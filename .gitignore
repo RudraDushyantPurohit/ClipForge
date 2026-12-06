@@ -26,6 +26,7 @@ youtube_token.pickle
 *.pkl
 
 # ── Generated output — large files ───────
+assets/
 output/
 output/images/
 *.mp4

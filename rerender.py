@@ -33,12 +33,18 @@ def main():
     args = ap.parse_args()
     _vc._PROGRESS_EVERY = 5  # progress print every 5s of video
 
+    run_tag = args.run
+    if not run_tag and args.images_dir:
+        candidate = os.path.basename(os.path.normpath(args.images_dir))
+        if os.path.isdir(os.path.join(config.OUTPUT_DIR, candidate)):
+            run_tag = candidate
+
     # Determine paths
-    if args.run:
-        run_output = os.path.join(config.OUTPUT_DIR, args.run)
+    if run_tag:
+        run_output = os.path.join(config.OUTPUT_DIR, run_tag)
         script_path = args.script or os.path.join(run_output, "script.json")
         audio_path  = args.audio  or os.path.join(run_output, "narration.mp3")
-        images_dir  = args.images_dir or os.path.join("assets", args.run)
+        images_dir  = args.images_dir or os.path.join("assets", run_tag)
         target_out  = run_output
     else:
         script_path = args.script or os.path.join(config.OUTPUT_DIR, "script.json")
