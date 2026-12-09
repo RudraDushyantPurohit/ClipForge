@@ -49,6 +49,8 @@ def _parse_args():
                     help="Render a 60-90s vertical Short instead of the default 6-8 min video")
     ap.add_argument("--images-dir", default="",
                     help="Folder of per-section images (e.g. 1.png, 2.png). Skips card generation & Pexels.")
+    ap.add_argument("--regen-cards", action="store_true",
+                    help="Force regeneration of 1.png/2.png/3.png and missing backgrounds even if they exist")
     ap.add_argument("--skip-ai", action="store_true",
                     help="Reuse existing research.json and script.json from the run directory")
     ap.add_argument("--resume", action="store_true",
@@ -58,6 +60,9 @@ def _parse_args():
                     help="Resume pipeline directly from step: 1 (research), 2 (script), 3 (visuals), 4 (narration), 5 (video), 6 (review)")
     ap.add_argument("--no-review", action="store_true",
                     help="Skip browser review dashboard and stop immediately after video render")
+    ap.add_argument("--device", default="",
+                    choices=["", "auto", "gpu", "cpu"],
+                    help="Render device toggle: auto (GPU if available), gpu (NVENC/CUDA), or cpu (libx264)")
     return ap.parse_args()
 
 
@@ -186,10 +191,10 @@ def run():
         needed_cards = [os.path.join(run_assets_dir, f"{i}.png") for i in (1, 2, 3)]
         all_exist = all(os.path.isfile(p) for p in needed_cards)
 
-        if not all_exist:
+        if not all_exist or args.regen_cards:
             print(f"   → Generating verified section cards in {run_assets_dir}…")
             from video.cards import generate_section_cards
-            generate_section_cards(research, run_assets_dir)
+            generate_section_cards(research, run_assets_dir, force=args.regen_cards)
         else:
             print(f"   → Reusing existing section cards from {run_assets_dir}")
 
@@ -227,7 +232,11 @@ def run():
     if skip_video:
         print(f"   → [RESUME] Reusing existing video: {video_path}")
     else:
-        video_path = create_video(script, audio_path, run_output_dir, image_map)
+        video_path = create_video(
+            script, audio_path, run_output_dir, image_map,
+            video_type="shorts" if args.shorts else "normal",
+            render_device=args.device or None,
+        )
     video_path = os.path.abspath(video_path)
 
     # ── 6. Review ─────────────────────────────────────────────

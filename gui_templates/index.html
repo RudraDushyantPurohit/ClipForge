@@ -659,6 +659,15 @@ input[type=range]{width:100%;accent-color:var(--primary)}
               </select>
             </div>
 
+            <div class="settings-field">
+              <div class="field-label">Render Device</div>
+              <select id="s-render-device">
+                <option value="auto">🔄 Auto (NVIDIA GPU if available, else CPU)</option>
+                <option value="gpu">⚡ GPU (NVIDIA NVENC / CUDA, fallback CPU)</option>
+                <option value="cpu">🖥 CPU only (libx264 software render)</option>
+              </select>
+            </div>
+
             <div class="settings-cols">
               <div class="settings-field">
                 <div class="field-label">Ken Burns Zoom Start</div>
@@ -1193,8 +1202,9 @@ function loadSettings() {
     document.getElementById('quick-privacy').value = d.privacy || 'public';
     document.getElementById('upload-privacy').value = d.privacy || 'public';
 
-    // Render preset
+    // Render preset & device
     if (d.render_preset) document.getElementById('s-render-preset').value = d.render_preset;
+    if (d.render_device) document.getElementById('s-render-device').value = d.render_device;
 
     // B-roll interval (stored as float seconds, slider is integer seconds)
     const bri = Math.round(parseFloat(d.broll_interval) || 10);
@@ -1238,6 +1248,7 @@ function saveSettings() {
       music_volume:  parseInt(document.getElementById('s-music-vol').value) / 100,
       privacy:      document.getElementById('quick-privacy').value,
       render_preset: document.getElementById('s-render-preset').value,
+      render_device: document.getElementById('s-render-device').value,
       broll_interval: parseInt(document.getElementById('s-broll-interval').value),
       broll_xfade:    parseInt(document.getElementById('s-broll-xfade').value) / 10,
     })

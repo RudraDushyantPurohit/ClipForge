@@ -1,23 +1,26 @@
 """
-Beat or Miss — Section Cards Generator (Option 2B: Hybrid Cinematic + Glassmorphic HUD)
-Renders exactly 3 vertical cards (1080x1920 PNG) matched to script sections by position:
-  1.png — PRICE TREND (opening / verdict + price action + vector trend chart)
-  2.png — EARNINGS SCORECARD (the numbers: revenue & EPS actual vs est, operating metrics)
-  3.png — TAKEAWAY CARD (closing: guidance verdict, dividend facts, sentiment drivers)
+Beat or Miss — Section Cards Generator (Hybrid Cinematic + Word-Wrapped HUD)
+Renders 3 vertical cards (1080x1920 PNG) matched to script sections by position:
+  1.png — PRICE TREND (price tiles, 52-wk range, key levels, reaction summary)
+  2.png — HEADLINE NUMBERS (2-3 headline cards + segment/operating metrics breakdown)
+  3.png — CALL TAKEAWAYS (story-driven sections, guidance, earnings call highlights & watch box)
 
-Hybrid Architecture (Option 2B):
-- Uses AI-generated cinematic company backgrounds when available (assets/{run_tag}/bg_*.png)
-- Falls back to procedural dark ambient cinematic gradient when offline / quota exhausted
-- Composites sharp, frosted-glass (glassmorphism) HUD data tiles with 100% exact vector numbers
-- Phone screen optimized: big numbers, vibrant green/red pills, and burned-in compliance disclaimer:
-  "This is not investment advice. Always do your own due diligence."
+Visual Architecture:
+- Generates 3 distinct company-tailored AI backgrounds (bg_1.png, bg_2.png, bg_3.png)
+  with Pexels dark-vertical photography fallback and distinct procedural gradient fallback.
+- Composites a top-heavy vertical gradient vignette so upper/mid text stays crisp while
+  lower/edge imagery shines through.
+- Pixel-accurate word wrapping, font auto-fit, and dynamic vertical flow guarantee zero
+  text clipping, zero mid-word slicing, and zero border overflow.
 """
+from __future__ import annotations
+
 import os
-import sys
 import re
-import math
-import subprocess
+import sys
+import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
 import config
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -34,32 +37,48 @@ if hasattr(sys.stderr, "reconfigure"):
 W = 1080
 H = 1920
 
-# Color Palette
-BG_COLOR         = (10, 14, 22)        # Deep cinematic slate
-CARD_BG_GLASS    = (18, 24, 38, 215)   # Frosted glass tile fill
-CARD_BORDER_GLASS= (55, 75, 115, 220)  # Frosted glass metallic border
-BRAND_GOLD       = (245, 158, 11)      # Beat or Miss gold (#f59e0b)
-TEXT_WHITE       = (255, 255, 255)
-TEXT_GREY        = (165, 175, 192)
-TEXT_MUTED       = (115, 125, 140)
-GREEN_POSITIVE   = (34, 197, 94)       # Beat / Positive green (#22c55e)
-RED_NEGATIVE     = (239, 68, 68)       # Miss / Negative red (#ef4444)
-AMBER_BULLET     = (245, 158, 11)
+# Safe Layout Bounds
+MARGIN_X = 68
+CARD_W = W - 2 * MARGIN_X          # 944 px
+INNER_PAD_X = 34
+INNER_TEXT_W = CARD_W - 2 * INNER_PAD_X  # 876 px
+DISCLAIMER_Y = 1765
+MAX_CONTENT_Y = 1720
+
+# Color Palette (aligned with Muse reference cards)
+BG_COLOR          = (10, 14, 22)
+CARD_BG_GLASS     = (16, 22, 34, 215)
+CARD_BORDER_GLASS = (58, 76, 112, 210)
+BRAND_GOLD        = (245, 166, 35)
+TEXT_WHITE        = (255, 255, 255)
+TEXT_LIGHT        = (222, 228, 238)
+TEXT_GREY         = (162, 173, 192)
+TEXT_MUTED        = (118, 128, 145)
+GREEN_POSITIVE    = (34, 197, 94)
+RED_NEGATIVE      = (239, 68, 68)
+AMBER_BULLET      = (245, 166, 35)
 
 DISCLAIMER_TEXT = "This is not investment advice.\nAlways do your own due diligence."
 
-_font_cache = {}
+_font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
+_vignette_mask_cache: np.ndarray | None = None
 
+
+# ══════════════════════════════════════════════════════════════
+#  TYPOGRAPHY & LAYOUT HELPERS
+# ══════════════════════════════════════════════════════════════
 
 def _load_font(variant: str, size: int) -> ImageFont.FreeTypeFont:
     key = (variant, size)
     if key in _font_cache:
         return _font_cache[key]
-    
+
     preferred_paths = [
-        "C:/Windows/Fonts/arialbd.ttf" if variant == "bold" else "C:/Windows/Fonts/arial.ttf",
         "C:/Windows/Fonts/segoeuib.ttf" if variant == "bold" else "C:/Windows/Fonts/segoeui.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if variant == "bold" else "C:/Windows/Fonts/arial.ttf",
         "C:/Windows/Fonts/calibrib.ttf" if variant == "bold" else "C:/Windows/Fonts/calibri.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if variant == "bold"
+        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
     ]
     font = None
     for p in preferred_paths:
@@ -78,206 +97,408 @@ def _load_font(variant: str, size: int) -> ImageFont.FreeTypeFont:
     return font
 
 
-def _build_cinematic_base(bg_image_path: str = None) -> Image.Image:
+def _text_w(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
+    if not text:
+        return 0
+    bbox = draw.textbbox((0, 0), text, font=font)
+    return max(0, bbox[2] - bbox[0])
+
+
+def _text_h(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.FreeTypeFont) -> int:
+    bbox = draw.textbbox((0, 0), text or "Ag", font=font)
+    return max(1, bbox[3] - bbox[1])
+
+
+def _fit_font(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    variant: str,
+    start_size: int,
+    min_size: int,
+    max_width: int,
+) -> ImageFont.FreeTypeFont:
+    """Scale font down smoothly until single-line text fits inside max_width."""
+    size = start_size
+    while size > min_size:
+        f = _load_font(variant, size)
+        if _text_w(draw, text, f) <= max_width:
+            return f
+        size -= 2
+    return _load_font(variant, min_size)
+
+
+def _wrap_text(
+    draw: ImageDraw.ImageDraw,
+    text: str,
+    font: ImageFont.FreeTypeFont,
+    max_width: int,
+    max_lines: int | None = None,
+) -> list[str]:
+    """Word-wrap text cleanly to max_width without mid-word breaks."""
+    clean = " ".join((text or "").split())
+    if not clean:
+        return []
+
+    words = clean.split(" ")
+    lines: list[str] = []
+    current = ""
+
+    for word in words:
+        candidate = word if not current else f"{current} {word}"
+        if _text_w(draw, candidate, font) <= max_width:
+            current = candidate
+        else:
+            if current:
+                lines.append(current)
+                current = word
+            else:
+                # Single word wider than max_width: break gracefully
+                chunk = ""
+                for ch in word:
+                    if _text_w(draw, chunk + ch, font) <= max_width or not chunk:
+                        chunk += ch
+                    else:
+                        lines.append(chunk)
+                        chunk = ch
+                current = chunk
+            # If a single word pushed onto current still exceeds max_width, split it
+            if _text_w(draw, current, font) > max_width:
+                chunk = ""
+                for ch in current:
+                    if _text_w(draw, chunk + ch, font) <= max_width or not chunk:
+                        chunk += ch
+                    else:
+                        lines.append(chunk)
+                        chunk = ch
+                current = chunk
+
+    if current:
+        lines.append(current)
+
+    if max_lines is not None and len(lines) > max_lines:
+        lines = lines[:max_lines]
+        last = lines[-1]
+        while last and _text_w(draw, last + "…", font) > max_width:
+            if " " in last:
+                last = last.rsplit(" ", 1)[0]
+            else:
+                last = last[:-1]
+        lines[-1] = (last.rstrip(" ,.;:-") + "…") if last else "…"
+
+    return lines
+
+
+def _verdict_color(verdict: str, positive_hint: bool | None = None) -> tuple[int, int, int]:
+    v = (verdict or "").upper()
+    if any(k in v for k in ("ONE-OFF", "MIXED", "INLINE", "IN-LINE", "NEUTRAL", "CAUTIOUS")):
+        return BRAND_GOLD
+    if any(k in v for k in ("MISS", "CUT", "LOWER", "NEG")):
+        return RED_NEGATIVE
+    if any(k in v for k in ("BEAT", "RAISE", "HIGHER", "POS", "STRONG")):
+        return GREEN_POSITIVE
+    if positive_hint is not None:
+        return GREEN_POSITIVE if positive_hint else RED_NEGATIVE
+    return GREEN_POSITIVE
+
+
+# ══════════════════════════════════════════════════════════════
+#  CINEMATIC BASE & GRADIENT VIGNETTE
+# ══════════════════════════════════════════════════════════════
+
+def _get_vertical_scrim() -> np.ndarray:
     """
-    Builds the base canvas:
-    If a cinematic AI background exists, resizes and applies a dark contrast vignette.
-    Otherwise, creates a procedural deep cinematic dark gradient with subtle matrix lines.
+    Top-heavy vertical dark scrim (H, W, 1) float32 in [0, 1]:
+    - Top header (0..320): ~0.82 dark overlay for crisp header contrast
+    - Upper-mid (320..1220): ~0.62–0.68 dark overlay for clean HUD text
+    - Lower visual window (1220..1680): ~0.36–0.46 overlay so background art glows
+    - Bottom disclaimer (1680..1920): ~0.76 dark overlay
     """
+    global _vignette_mask_cache
+    if _vignette_mask_cache is not None:
+        return _vignette_mask_cache
+
+    ys = np.linspace(0.0, 1.0, H, dtype=np.float32)
+    # Piecewise smooth darkness curve along vertical axis
+    anchors_y = np.array([0.0, 0.16, 0.45, 0.62, 0.84, 0.92, 1.0], dtype=np.float32)
+    anchors_a = np.array([0.86, 0.74, 0.72, 0.56, 0.38, 0.74, 0.86], dtype=np.float32)
+    col_alpha = np.interp(ys, anchors_y, anchors_a)[:, np.newaxis]
+
+    # Slight horizontal edge vignette
+    xs = np.linspace(-1.0, 1.0, W, dtype=np.float32)
+    edge_darken = (np.abs(xs) ** 2.2) * 0.14
+    mask = np.clip(col_alpha + edge_darken[np.newaxis, :], 0.0, 0.92)
+    _vignette_mask_cache = mask[:, :, np.newaxis]
+    return _vignette_mask_cache
+
+
+def _build_procedural_bg(card_index: int = 1) -> Image.Image:
+    """
+    Refined dark studio backdrop (diagonal volumetric light shafts + subtle film grain)
+    used only when all AI/photo background sources are offline.
+    """
+    rng = np.random.default_rng(card_index * 9173)
+
+    palettes = {
+        1: ((8, 11, 18), (4, 6, 11), (245, 166, 35), (85, 130, 195)),
+        2: ((7, 12, 19), (4, 6, 11), (210, 145, 55), (55, 145, 165)),
+        3: ((10, 10, 18), (4, 6, 11), (245, 166, 35), (120, 100, 175)),
+    }
+    top_c, bot_c, warm_c, cool_c = palettes.get(card_index, palettes[1])
+
+    yy = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, np.newaxis, np.newaxis]
+    top_arr = np.array(top_c, dtype=np.float32)[np.newaxis, np.newaxis, :]
+    bot_arr = np.array(bot_c, dtype=np.float32)[np.newaxis, np.newaxis, :]
+    rgb = np.broadcast_to(top_arr * (1.0 - yy) + bot_arr * yy, (H, W, 3)).copy()
+
+    xs = np.linspace(0.0, 1.0, W, dtype=np.float32)[np.newaxis, :]
+    ys = np.linspace(0.0, 1.0, H, dtype=np.float32)[:, np.newaxis]
+
+    # Subtle diagonal architectural light shafts (lower half emphasis, dark top for HUD)
+    vertical_mask = np.clip((ys - 0.18) / 0.62, 0.0, 1.0) * (1.0 - np.clip((ys - 0.85) / 0.18, 0.0, 1.0))
+    diag = xs * 0.85 + ys * 0.35
+    beam_1 = np.exp(-((diag - (0.68 if card_index != 2 else 0.78)) / 0.11) ** 2) * vertical_mask
+    beam_2 = np.exp(-((diag - (0.98 if card_index != 2 else 0.52)) / 0.16) ** 2) * vertical_mask
+
+    rgb += np.array(warm_c, dtype=np.float32)[np.newaxis, np.newaxis, :] * (beam_1[:, :, np.newaxis] * 0.16)
+    rgb += np.array(cool_c, dtype=np.float32)[np.newaxis, np.newaxis, :] * (beam_2[:, :, np.newaxis] * 0.10)
+
+    # Subtle photographic sensor grain
+    grain = rng.normal(0.0, 2.2, size=(H, W, 1)).astype(np.float32)
+    rgb = np.clip(rgb + grain, 0, 255).astype(np.uint8)
+    return Image.fromarray(rgb, mode="RGB").convert("RGBA")
+
+
+def _build_cinematic_base(bg_image_path: str | None = None, card_index: int = 1) -> Image.Image:
+    """Load AI/photo background with top-heavy gradient vignette, or distinct procedural fallback."""
     if bg_image_path and os.path.isfile(bg_image_path):
         try:
-            bg = Image.open(bg_image_path).convert("RGBA").resize((W, H), Image.Resampling.LANCZOS)
-            # High-contrast dimming overlay for crisp typography legibility
-            dimmer = Image.new("RGBA", (W, H), (10, 14, 22, 170))
-            return Image.alpha_composite(bg, dimmer)
+            img = Image.open(bg_image_path).convert("RGB")
+            iw, ih = img.size
+            if (iw, ih) != (W, H):
+                scale = max(W / iw, H / ih)
+                nw, nh = int(round(iw * scale)), int(round(ih * scale))
+                img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                left = max(0, (nw - W) // 2)
+                top = max(0, (nh - H) // 2)
+                img = img.crop((left, top, left + W, top + H))
+
+            arr = np.asarray(img, dtype=np.float32)
+            scrim = _get_vertical_scrim()
+            tint = np.array(BG_COLOR, dtype=np.float32)[np.newaxis, np.newaxis, :]
+            blended = arr * (1.0 - scrim) + tint * scrim
+            return Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), mode="RGB").convert("RGBA")
         except Exception as e:
             print(f"   ⚠ Could not load {bg_image_path} ({e}); using procedural background.")
 
-    # Procedural dark cinematic gradient canvas
-    base = Image.new("RGBA", (W, H), (10, 14, 22, 255))
-    draw = ImageDraw.Draw(base)
-    # Vertical gradient from deep sapphire to obsidian
-    top_c = (16, 22, 36)
-    bot_c = (8, 10, 16)
-    for y in range(0, H, 4):
-        t = y / H
-        r = int(top_c[0] * (1 - t) + bot_c[0] * t)
-        g = int(top_c[1] * (1 - t) + bot_c[1] * t)
-        b = int(top_c[2] * (1 - t) + bot_c[2] * t)
-        draw.rectangle([0, y, W, y + 4], fill=(r, g, b, 255))
-
-    # Subtle ambient tech grid lines
-    grid_col = (28, 38, 58, 40)
-    for gx in range(0, W, 80):
-        draw.line([(gx, 0), (gx, H)], fill=grid_col, width=1)
-    for gy in range(0, H, 80):
-        draw.line([(0, gy), (W, gy)], fill=grid_col, width=1)
-
-    return base
+    return _build_procedural_bg(card_index=card_index)
 
 
-def _draw_header(draw: ImageDraw.ImageDraw, ticker: str, title_line2: str, subtitle: str = ""):
-    """Draw standard high-impact Beat or Miss brand header with ticker pill."""
-    font_brand = _load_font("bold", 72)
+# ══════════════════════════════════════════════════════════════
+#  SHARED HEADER & FOOTER
+# ══════════════════════════════════════════════════════════════
+
+def _draw_header(
+    draw: ImageDraw.ImageDraw,
+    headline_title: str,
+    subtitle: str = "",
+) -> int:
+    """
+    Draw the clean Muse-style Beat or Miss header:
+      BEAT OR MISS (gold)
+      {TICKER} {QUARTER} {FY} · {SECTION} (auto-fitted bold white)
+      subtitle (wrapped muted grey)
+    Returns bottom y coordinate after header.
+    """
+    y = 66
+    font_brand = _load_font("bold", 64)
     brand = "BEAT OR MISS"
-    bbox_b = draw.textbbox((0, 0), brand, font=font_brand)
-    bw = bbox_b[2] - bbox_b[0]
-    draw.text(((W - bw) // 2, 75), brand, font=font_brand, fill=BRAND_GOLD)
+    bw = _text_w(draw, brand, font_brand)
+    draw.text(((W - bw) // 2, y), brand, font=font_brand, fill=BRAND_GOLD)
+    y += _text_h(draw, brand, font_brand) + 18
 
-    # Sleek ticker / quarter pill tag
-    pill_text = ticker.upper()
-    font_pill = _load_font("bold", 30)
-    bbox_p = draw.textbbox((0, 0), pill_text, font=font_pill)
-    pw = bbox_p[2] - bbox_p[0]
-    px1 = (W - pw) // 2 - 24
-    py1 = 165
-    px2 = px1 + pw + 48
-    py2 = py1 + 44
-    draw.rounded_rectangle([px1, py1, px2, py2], radius=12, fill=(245, 158, 11, 40), outline=BRAND_GOLD, width=2)
-    draw.text(((W - pw) // 2, py1 + 6), pill_text, font=font_pill, fill=TEXT_WHITE)
-
-    # Sub-header title
-    font_t2 = _load_font("bold", 54)
-    bbox_t = draw.textbbox((0, 0), title_line2, font=font_t2)
-    tw = bbox_t[2] - bbox_t[0]
-    draw.text(((W - tw) // 2, 225), title_line2, font=font_t2, fill=TEXT_WHITE)
+    font_title = _fit_font(draw, headline_title, "bold", 50, 32, W - 2 * MARGIN_X)
+    tw = _text_w(draw, headline_title, font_title)
+    draw.text(((W - tw) // 2, y), headline_title, font=font_title, fill=TEXT_WHITE)
+    y += _text_h(draw, headline_title, font_title) + 14
 
     if subtitle:
-        font_sub = _load_font("regular", 30)
-        bbox_s = draw.textbbox((0, 0), subtitle, font=font_sub)
-        sw = bbox_s[2] - bbox_s[0]
-        draw.text(((W - sw) // 2, 290), subtitle, font=font_sub, fill=TEXT_GREY)
+        font_sub = _load_font("regular", 28)
+        sub_lines = _wrap_text(draw, subtitle, font_sub, W - 2 * MARGIN_X, max_lines=2)
+        for line in sub_lines:
+            lw = _text_w(draw, line, font_sub)
+            draw.text(((W - lw) // 2, y), line, font=font_sub, fill=TEXT_GREY)
+            y += _text_h(draw, line, font_sub) + 10
+        y += 14
+
+    return y + 14
 
 
-def _draw_disclaimer(draw: ImageDraw.ImageDraw, y: int = 1750):
-    font_disc = _load_font("regular", 26)
-    lines = DISCLAIMER_TEXT.split("\n")
-    for i, line in enumerate(lines):
-        bbox = draw.textbbox((0, 0), line, font=font_disc)
-        w = bbox[2] - bbox[0]
-        draw.text(((W - w) // 2, y + i * 36), line, font=font_disc, fill=TEXT_MUTED)
-
-
-def _draw_pill_badge(draw: ImageDraw.ImageDraw, text: str, x: int, y: int, positive: bool = True):
-    """Draw a vibrant rounded pill badge for BEAT or MISS."""
-    font = _load_font("bold", 30)
-    bbox = draw.textbbox((0, 0), text, font=font)
-    tw = bbox[2] - bbox[0]
-    th = bbox[3] - bbox[1]
-    pad_x, pad_y = 18, 8
-    bg_col = (34, 197, 94, 230) if positive else (239, 68, 68, 230)
-    draw.rounded_rectangle([x, y, x + tw + pad_x * 2, y + th + pad_y * 2], radius=12, fill=bg_col)
-    draw.text((x + pad_x, y + pad_y - 2), text, font=font, fill=(255, 255, 255, 255))
+def _draw_disclaimer(draw: ImageDraw.ImageDraw, y: int = DISCLAIMER_Y):
+    font_disc = _load_font("regular", 24)
+    for i, line in enumerate(DISCLAIMER_TEXT.split("\n")):
+        w = _text_w(draw, line, font_disc)
+        draw.text(((W - w) // 2, y + i * 34), line, font=font_disc, fill=TEXT_MUTED)
 
 
 # ══════════════════════════════════════════════════════════════
 #  CARD 1: PRICE TREND (1.png)
 # ══════════════════════════════════════════════════════════════
 
-def render_price_trend_card(ticker: str, data: dict, out_path: str, bg_image_path: str = None) -> str:
-    base = _build_cinematic_base(bg_image_path)
+def render_price_trend_card(
+    ticker: str,
+    quarter: str,
+    fy: str,
+    data: dict,
+    out_path: str,
+    bg_image_path: str | None = None,
+) -> str:
+    base = _build_cinematic_base(bg_image_path, card_index=1)
     hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(hud)
 
-    sub = data.get("subtitle", "Multi-Timeframe Reaction & Levels")
-    _draw_header(draw, ticker, "PRICE TREND", sub)
+    sub = data.get("subtitle", "Price action & trend into the print")
+    header_txt = f"{ticker.upper()} {quarter.upper()} {fy.upper()} · Price Trend"
+    y = _draw_header(draw, header_txt, sub) + 12
 
-    # 1. Performance tiles: 2 rows x 3 columns
-    metrics = data.get("metrics", [
-        {"label": "YTD", "value": "+15.2%", "positive": True},
-        {"label": "3M", "value": "+5.4%", "positive": True},
-        {"label": "1M", "value": "-2.1%", "positive": False},
-        {"label": "1W", "value": "-1.8%", "positive": False},
-        {"label": "Day", "value": "-0.9%", "positive": False},
-        {"label": "Reaction", "value": "+13.4%", "positive": True},
-    ])
-
-    tile_w = 285
-    tile_h = 195
-    start_x = 75
-    gap_x = 35
-    start_y = 355
-    gap_y = 30
-
-    font_lbl = _load_font("regular", 28)
-    font_val = _load_font("bold", 52)
-
-    for idx, m in enumerate(metrics[:6]):
-        r = idx // 3
-        c = idx % 3
-        x = start_x + c * (tile_w + gap_x)
-        y = start_y + r * (tile_h + gap_y)
-
-        draw.rounded_rectangle([x, y, x + tile_w, y + tile_h], radius=16, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-        
-        lbl = str(m.get("label", ""))
-        bbox_l = draw.textbbox((0, 0), lbl, font=font_lbl)
-        draw.text((x + (tile_w - (bbox_l[2] - bbox_l[0])) // 2, y + 25), lbl, font=font_lbl, fill=TEXT_GREY)
-
-        val = str(m.get("value", ""))
-        is_pos = m.get("positive", not val.startswith("-"))
-        val_color = GREEN_POSITIVE if is_pos else RED_NEGATIVE
-        bbox_v = draw.textbbox((0, 0), val, font=font_val)
-        draw.text((x + (tile_w - (bbox_v[2] - bbox_v[0])) // 2, y + 90), val, font=font_val, fill=val_color)
-
-    # 2. Dynamic Price Trend Sparkline Chart
-    chart_y1 = 820
-    chart_y2 = 1240
-    draw.rounded_rectangle([75, chart_y1, W - 75, chart_y2], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-
-    font_sec = _load_font("bold", 38)
-    draw.text((110, chart_y1 + 25), "EARNINGS DAY REACTION CHART", font=font_sec, fill=TEXT_WHITE)
-
-    # Dashed prior close baseline
-    draw.line([(110, chart_y1 + 250), (W - 110, chart_y1 + 250)], fill=(70, 85, 115, 180), width=2)
-    font_pc = _load_font("regular", 24)
-    draw.text((110, chart_y1 + 258), "--- Prior Close Level ---", font=font_pc, fill=TEXT_MUTED)
-
-    # Neon rising price curve points (procedural breakout curve)
-    rx_metric = next((m for m in metrics if "Reaction" in m.get("label", "")), metrics[-1])
-    is_breakout = rx_metric.get("positive", True)
-    c_color = GREEN_POSITIVE if is_breakout else RED_NEGATIVE
-
-    curve_pts = [
-        (130, chart_y1 + 250),
-        (250, chart_y1 + 245),
-        (370, chart_y1 + 252),
-        (480, chart_y1 + 230),
-        (560, chart_y1 + 170 if is_breakout else chart_y1 + 310),
-        (660, chart_y1 + 115 if is_breakout else chart_y1 + 340),
-        (780, chart_y1 + 95  if is_breakout else chart_y1 + 360),
-        (920, chart_y1 + 80  if is_breakout else chart_y1 + 375),
+    # 1. Performance tiles (supports 5 tiles [3+2 centered] or 6 tiles [3+3])
+    metrics = data.get("metrics") or [
+        {"label": "YTD", "value": "—", "positive": True},
+        {"label": "1M", "value": "—", "positive": True},
+        {"label": "5-day", "value": "—", "positive": True},
+        {"label": "Day", "value": "—", "positive": True},
+        {"label": "Reaction", "value": "—", "positive": True},
     ]
-    # Draw thicker neon line
-    for i in range(len(curve_pts) - 1):
-        draw.line([curve_pts[i], curve_pts[i + 1]], fill=c_color, width=6)
+    tiles = metrics[:6]
+    n_tiles = len(tiles)
 
-    # Glowing reaction point at the breakout tip
-    tip_x, tip_y = curve_pts[-1]
-    draw.ellipse([tip_x - 12, tip_y - 12, tip_x + 12, tip_y + 12], fill=c_color)
-    draw.ellipse([tip_x - 6, tip_y - 6, tip_x + 6, tip_y + 6], fill=(255, 255, 255))
-    rx_val = rx_metric.get("value", "+13.4%")
-    draw.text((tip_x - 140, tip_y - 45), f"Breakout: {rx_val}", font=_load_font("bold", 32), fill=c_color)
+    tile_w = 294
+    tile_h = 176
+    gap_x = 31
+    gap_y = 26
 
-    # Volume bars at bottom of chart
-    for vx, vh in [(220, 25), (320, 35), (440, 45), (560, 95), (660, 130), (780, 110), (890, 140)]:
-        draw.rectangle([vx, chart_y2 - 20 - vh, vx + 25, chart_y2 - 20], fill=(*c_color, 120))
+    rows = [tiles[:3], tiles[3:]] if n_tiles > 3 else [tiles]
+    for row in rows:
+        row_total_w = len(row) * tile_w + (len(row) - 1) * gap_x
+        row_start_x = (W - row_total_w) // 2
+        for c, m in enumerate(row):
+            x = row_start_x + c * (tile_w + gap_x)
+            draw.rounded_rectangle(
+                [x, y, x + tile_w, y + tile_h],
+                radius=16,
+                fill=CARD_BG_GLASS,
+                outline=CARD_BORDER_GLASS,
+                width=2,
+            )
 
-    # 3. Reaction Summary Box
-    box_y = 1270
-    draw.rounded_rectangle([75, box_y, W - 75, box_y + 190], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-    rx_box = data.get("reaction_box", {})
-    rx_title = rx_box.get("title", f"{ticker.upper()} Post-Earnings Reaction")
-    rx_sub = rx_box.get("subtitle", "Surging volume following verified print")
-    font_rx_t = _load_font("bold", 40)
-    bbox_rt = draw.textbbox((0, 0), rx_title, font=font_rx_t)
-    draw.text(((W - (bbox_rt[2] - bbox_rt[0])) // 2, box_y + 35), rx_title, font=font_rx_t, fill=c_color)
+            lbl = str(m.get("label", ""))
+            font_lbl = _fit_font(draw, lbl, "regular", 26, 19, tile_w - 28)
+            lw = _text_w(draw, lbl, font_lbl)
+            draw.text((x + (tile_w - lw) // 2, y + 26), lbl, font=font_lbl, fill=TEXT_GREY)
 
-    font_rx_s = _load_font("regular", 32)
-    bbox_rs = draw.textbbox((0, 0), rx_sub, font=font_rx_s)
-    draw.text(((W - (bbox_rs[2] - bbox_rs[0])) // 2, box_y + 105), rx_sub, font=font_rx_s, fill=TEXT_GREY)
+            val = str(m.get("value", "—"))
+            if "positive" in m:
+                is_pos = bool(m["positive"])
+                val_color = GREEN_POSITIVE if is_pos else RED_NEGATIVE
+            elif val.startswith("-"):
+                val_color = RED_NEGATIVE
+            elif val.startswith("+"):
+                val_color = GREEN_POSITIVE
+            else:
+                val_color = TEXT_WHITE
 
-    _draw_disclaimer(draw, 1750)
+            font_val = _fit_font(draw, val, "bold", 48, 28, tile_w - 28)
+            vw = _text_w(draw, val, font_val)
+            vh = _text_h(draw, val, font_val)
+            draw.text((x + (tile_w - vw) // 2, y + 78 + max(0, (58 - vh) // 2)), val, font=font_val, fill=val_color)
+        y += tile_h + gap_y
+
+    # 2. Optional 52-week range pill
+    range_pill = data.get("range_pill")
+    if not isinstance(range_pill, dict):
+        # Try extracting 52-wk range from day_levels if legacy JSON didn't provide range_pill
+        for dl in data.get("day_levels", []):
+            m = re.search(r"52-week.*?\$([0-9,.]+).*?\$([0-9,.]+)", str(dl), re.IGNORECASE)
+            if m:
+                range_pill = {"label": "52-wk range", "value": f"${m.group(1)} - ${m.group(2)}"}
+                break
+
+    if isinstance(range_pill, dict) and range_pill.get("value"):
+        pill_h = 136
+        draw.rounded_rectangle(
+            [MARGIN_X, y, W - MARGIN_X, y + pill_h],
+            radius=16,
+            fill=CARD_BG_GLASS,
+            outline=CARD_BORDER_GLASS,
+            width=2,
+        )
+        r_lbl = str(range_pill.get("label", "52-wk range"))
+        r_val = str(range_pill.get("value", ""))
+        f_rl = _fit_font(draw, r_lbl, "regular", 26, 20, INNER_TEXT_W)
+        f_rv = _fit_font(draw, r_val, "bold", 44, 28, INNER_TEXT_W)
+        draw.text(((W - _text_w(draw, r_lbl, f_rl)) // 2, y + 20), r_lbl, font=f_rl, fill=TEXT_GREY)
+        draw.text(((W - _text_w(draw, r_val, f_rv)) // 2, y + 62), r_val, font=f_rv, fill=TEXT_WHITE)
+        y += pill_h + 30
+    else:
+        y += 14
+
+    # 3. Centered Price Levels Summary Lines (wrapped safely, zero clipping)
+    day_levels = data.get("day_levels") or []
+    font_lvl = _load_font("regular", 30)
+    level_colors = [TEXT_WHITE, TEXT_LIGHT, TEXT_GREY, BRAND_GOLD, TEXT_GREY]
+
+    for idx, raw_line in enumerate(day_levels[:5]):
+        line_str = str(raw_line).strip()
+        if not line_str:
+            continue
+        col = BRAND_GOLD if ("52-wk" in line_str.lower() or "52-week" in line_str.lower() or "high" in line_str.lower()) else level_colors[idx % len(level_colors)]
+        wrapped = _wrap_text(draw, line_str, font_lvl, W - 2 * MARGIN_X - 20, max_lines=2)
+        for wl in wrapped:
+            if y + 40 > MAX_CONTENT_Y - 230:
+                break
+            ww = _text_w(draw, wl, font_lvl)
+            draw.text(((W - ww) // 2, y), wl, font=font_lvl, fill=col)
+            y += _text_h(draw, wl, font_lvl) + 10
+        y += 6
+
+    # 4. Reaction Summary Box (auto-sized height, wrapped title & subtitle)
+    rx_box = data.get("reaction_box") or {}
+    rx_title = str(rx_box.get("title") or f"{ticker.upper()} Post-Earnings Reaction")
+    rx_sub = str(rx_box.get("subtitle") or "")
+    is_pos_rx = bool(rx_box.get("positive", True))
+    rx_col = GREEN_POSITIVE if is_pos_rx else BRAND_GOLD
+
+    font_rx_t = _load_font("bold", 36)
+    font_rx_s = _load_font("regular", 28)
+    t_lines = _wrap_text(draw, rx_title, font_rx_t, INNER_TEXT_W, max_lines=2)
+    s_lines = _wrap_text(draw, rx_sub, font_rx_s, INNER_TEXT_W, max_lines=3)
+
+    t_h = sum(_text_h(draw, l, font_rx_t) + 8 for l in t_lines)
+    s_h = sum(_text_h(draw, l, font_rx_s) + 8 for l in s_lines)
+    box_pad_y = 28
+    box_h = box_pad_y * 2 + t_h + (8 if s_lines else 0) + s_h
+
+    box_y = min(max(y + 24, 1180), MAX_CONTENT_Y - box_h - 10)
+    draw.rounded_rectangle(
+        [MARGIN_X, box_y, W - MARGIN_X, box_y + box_h],
+        radius=18,
+        fill=CARD_BG_GLASS,
+        outline=CARD_BORDER_GLASS,
+        width=2,
+    )
+
+    cy = box_y + box_pad_y
+    for l in t_lines:
+        lw = _text_w(draw, l, font_rx_t)
+        draw.text(((W - lw) // 2, cy), l, font=font_rx_t, fill=rx_col)
+        cy += _text_h(draw, l, font_rx_t) + 8
+    if s_lines:
+        cy += 8
+        for l in s_lines:
+            lw = _text_w(draw, l, font_rx_s)
+            draw.text(((W - lw) // 2, cy), l, font=font_rx_s, fill=TEXT_LIGHT)
+            cy += _text_h(draw, l, font_rx_s) + 8
+
+    _draw_disclaimer(draw)
     final = Image.alpha_composite(base, hud).convert("RGB")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     final.save(out_path, "PNG")
@@ -285,103 +506,146 @@ def render_price_trend_card(ticker: str, data: dict, out_path: str, bg_image_pat
 
 
 # ══════════════════════════════════════════════════════════════
-#  CARD 2: EARNINGS SCORECARD (2.png)
+#  CARD 2: HEADLINE NUMBERS & SEGMENT SCORECARD (2.png)
 # ══════════════════════════════════════════════════════════════
 
-def render_scorecard_card(ticker: str, quarter: str, fy: str, data: dict, out_path: str, bg_image_path: str = None) -> str:
-    base = _build_cinematic_base(bg_image_path)
+def render_scorecard_card(
+    ticker: str,
+    quarter: str,
+    fy: str,
+    data: dict,
+    out_path: str,
+    bg_image_path: str | None = None,
+) -> str:
+    base = _build_cinematic_base(bg_image_path, card_index=2)
     hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(hud)
 
-    sub = data.get("subtitle", f"Actual vs Consensus Expectations")
-    _draw_header(draw, f"{ticker.upper()} · {quarter.upper()} {fy.upper()}", "THE SCORECARD", sub)
+    sub = data.get("subtitle", "Actual vs analyst expectations")
+    header_txt = f"{ticker.upper()} {quarter.upper()} {fy.upper()} · Headline Numbers"
+    y = _draw_header(draw, header_txt, sub) + 6
 
-    # 1. Revenue Card
-    rev = data.get("revenue", {})
-    rev_label = rev.get("label", "Revenue ($M)")
-    rev_verdict = rev.get("verdict", "BEAT").upper()
-    rev_yoy = rev.get("yoy", "")
-    rev_est = str(rev.get("est", "—"))
-    rev_act = str(rev.get("actual", "—"))
-    is_rev_beat = "BEAT" in rev_verdict
+    # 1. Build 2 or 3 headline cards (Revenue, EPS, optional standout segment)
+    headline_items = list(data.get("headline_metrics") or [])
+    if not headline_items:
+        rev = data.get("revenue") or {}
+        eps = data.get("eps") or {}
+        if rev:
+            headline_items.append({
+                "label": rev.get("label", "Revenue"),
+                "est": rev.get("est", "—"),
+                "actual": rev.get("actual", "—"),
+                "verdict": rev.get("verdict", "BEAT"),
+                "context": rev.get("context") or rev.get("yoy", ""),
+            })
+        if eps:
+            headline_items.append({
+                "label": eps.get("label", "Adj. EPS"),
+                "est": eps.get("est", "—"),
+                "actual": eps.get("actual", "—"),
+                "verdict": eps.get("verdict", "BEAT"),
+                "context": eps.get("context", ""),
+            })
+    headline_items = headline_items[:3]
 
-    box_y1 = 350
-    draw.rounded_rectangle([75, box_y1, W - 75, box_y1 + 225], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-    
-    font_hdr = _load_font("bold", 38)
-    rev_title = rev_label + (f"  ({rev_yoy})" if rev_yoy else "")
-    draw.text((120, box_y1 + 28), rev_title, font=font_hdr, fill=TEXT_WHITE)
-    _draw_pill_badge(draw, rev_verdict, W - 280, box_y1 + 24, positive=is_rev_beat)
+    # Compact slightly when 3 headline boxes + 4-5 operating bullets are shown
+    compact = len(headline_items) >= 3
+    box_pad_y = 20 if compact else 24
 
-    font_sub_est = _load_font("regular", 28)
-    font_val_est = _load_font("bold", 48)
-    font_val_act = _load_font("bold", 72)
-    v_col = GREEN_POSITIVE if is_rev_beat else RED_NEGATIVE
+    for item in headline_items:
+        lbl = str(item.get("label", "Metric"))
+        verdict = str(item.get("verdict", "")).upper()
+        est_txt = f"{item.get('est', '—')} est."
+        act_txt = f"{item.get('actual', '—')} actual"
+        ctx_txt = str(item.get("context") or item.get("yoy") or "").strip()
+        v_col = _verdict_color(verdict)
 
-    draw.text((160, box_y1 + 95), rev_est, font=font_val_est, fill=TEXT_WHITE)
-    draw.text((160, box_y1 + 160), "CONSENSUS EST.", font=font_sub_est, fill=TEXT_GREY)
+        top_title = f"{lbl} · {verdict}" if verdict else lbl
+        f_top = _fit_font(draw, top_title, "bold", 34 if compact else 36, 24, INNER_TEXT_W)
+        f_est = _fit_font(draw, est_txt, "regular", 34 if compact else 38, 22, int(INNER_TEXT_W * 0.44))
+        f_act = _fit_font(draw, act_txt, "bold", 42 if compact else 48, 24, int(INNER_TEXT_W * 0.54))
+        f_ctx = _load_font("regular", 25 if compact else 27)
 
-    draw.text((610, box_y1 + 75), rev_act, font=font_val_act, fill=v_col)
-    draw.text((610, box_y1 + 160), "REPORTED ACTUAL", font=font_sub_est, fill=v_col)
+        ctx_lines = _wrap_text(draw, ctx_txt, f_ctx, INNER_TEXT_W, max_lines=2) if ctx_txt else []
+        top_h = _text_h(draw, top_title, f_top)
+        mid_h = max(_text_h(draw, est_txt, f_est), _text_h(draw, act_txt, f_act))
+        ctx_h = sum(_text_h(draw, l, f_ctx) + 6 for l in ctx_lines)
 
-    # 2. EPS Card
-    eps = data.get("eps", {})
-    eps_label = eps.get("label", "Adjusted EPS")
-    eps_verdict = eps.get("verdict", "BEAT").upper()
-    eps_est = str(eps.get("est", "—"))
-    eps_act = str(eps.get("actual", "—"))
-    is_eps_beat = "BEAT" in eps_verdict
-    eps_col = GREEN_POSITIVE if is_eps_beat else RED_NEGATIVE
+        box_h = box_pad_y * 2 + top_h + 16 + mid_h + (18 + ctx_h if ctx_lines else 0)
+        draw.rounded_rectangle(
+            [MARGIN_X, y, W - MARGIN_X, y + box_h],
+            radius=16,
+            fill=CARD_BG_GLASS,
+            outline=CARD_BORDER_GLASS,
+            width=2,
+        )
 
-    box_y2 = 615
-    draw.rounded_rectangle([75, box_y2, W - 75, box_y2 + 225], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
+        # Top centered "{Label} · {VERDICT}"
+        tw = _text_w(draw, top_title, f_top)
+        draw.text(((W - tw) // 2, y + box_pad_y), top_title, font=f_top, fill=TEXT_WHITE)
 
-    draw.text((120, box_y2 + 28), eps_label, font=font_hdr, fill=TEXT_WHITE)
-    _draw_pill_badge(draw, eps_verdict, W - 280, box_y2 + 24, positive=is_eps_beat)
+        # Middle row: est on left, actual on right (collision-free)
+        mid_y = y + box_pad_y + top_h + 16
+        left_x = MARGIN_X + INNER_PAD_X + 20
+        right_x = W - MARGIN_X - INNER_PAD_X - 20 - _text_w(draw, act_txt, f_act)
+        draw.text((left_x, mid_y + 4), est_txt, font=f_est, fill=TEXT_GREY)
+        draw.text((right_x, mid_y), act_txt, font=f_act, fill=v_col)
 
-    draw.text((160, box_y2 + 95), eps_est, font=font_val_est, fill=TEXT_WHITE)
-    draw.text((160, box_y2 + 160), "CONSENSUS EST.", font=font_sub_est, fill=TEXT_GREY)
+        # Context line centered below
+        if ctx_lines:
+            cy = mid_y + mid_h + 18
+            for cl in ctx_lines:
+                cw = _text_w(draw, cl, f_ctx)
+                draw.text(((W - cw) // 2, cy), cl, font=f_ctx, fill=TEXT_LIGHT)
+                cy += _text_h(draw, cl, f_ctx) + 6
 
-    draw.text((610, box_y2 + 75), eps_act, font=font_val_act, fill=eps_col)
-    draw.text((610, box_y2 + 160), "REPORTED ACTUAL", font=font_sub_est, fill=eps_col)
+        y += box_h + (16 if compact else 22)
 
-    # 3. Key Operating Numbers
-    y_curr = 880
-    font_sec = _load_font("bold", 42)
-    draw.text((95, y_curr), "Key Operating Metrics:", font=font_sec, fill=TEXT_WHITE)
-    y_curr += 65
+    # 2. Key Operating & Segment Numbers (uncramped, word-wrapped, zero overflow)
+    y += 10
+    font_sec = _load_font("bold", 36)
+    sec_hdr = "Key operating numbers:"
+    draw.text(((W - _text_w(draw, sec_hdr, font_sec)) // 2, y), sec_hdr, font=font_sec, fill=TEXT_WHITE)
+    y += _text_h(draw, sec_hdr, font_sec) + 22
 
-    card_op_y = y_curr
-    draw.rounded_rectangle([75, card_op_y, W - 75, card_op_y + 510], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
+    op_nums = data.get("operating_numbers") or []
+    avail_h = MAX_CONTENT_Y - y
+    items_to_draw = op_nums[:5]
+    # Pick typography size based on item count & remaining space
+    dense = len(items_to_draw) >= 5 or avail_h < 560
+    f_b_title = _load_font("bold", 31 if dense else 34)
+    f_b_sub = _load_font("regular", 25 if dense else 28)
 
-    font_b_title = _load_font("bold", 34)
-    font_b_sub   = _load_font("regular", 28)
+    bullet_x = MARGIN_X + 12
+    text_x = bullet_x + 36
+    text_max_w = W - MARGIN_X - text_x
 
-    op_nums = data.get("operating_numbers", [])
-    if not op_nums:
-        op_nums = [
-            {"title": "Core Segment Revenue Growth", "subtitle": "Outperformed broader market"},
-            {"title": "Operating Margin Expansion", "subtitle": "Strong pricing power and discipline"},
-            {"title": "Free Cash Flow Generation", "subtitle": "Fueling capital returns & reinvestment"},
-            {"title": "Next-Gen Infrastructure Backlog", "subtitle": "Multi-quarter demand visibility"}
-        ]
-
-    cur_item_y = card_op_y + 35
-    for item in op_nums[:4]:
+    for item in items_to_draw:
         title = item.get("title", "") if isinstance(item, dict) else str(item)
         sub_text = item.get("subtitle", "") if isinstance(item, dict) else ""
 
-        # Amber diamond / badge bullet
-        draw.ellipse([110, cur_item_y + 8, 128, cur_item_y + 26], fill=AMBER_BULLET)
-        draw.text((148, cur_item_y), title, font=font_b_title, fill=TEXT_WHITE)
-        cur_item_y += 46
-        if sub_text:
-            draw.text((148, cur_item_y), sub_text, font=font_b_sub, fill=TEXT_GREY)
-            cur_item_y += 56
-        else:
-            cur_item_y += 20
+        t_lines = _wrap_text(draw, title, f_b_title, text_max_w, max_lines=2)
+        s_lines = _wrap_text(draw, sub_text, f_b_sub, text_max_w, max_lines=2) if sub_text else []
 
-    _draw_disclaimer(draw, 1750)
+        needed_h = (
+            sum(_text_h(draw, l, f_b_title) + 6 for l in t_lines)
+            + sum(_text_h(draw, l, f_b_sub) + 6 for l in s_lines)
+            + (12 if dense else 18)
+        )
+        if y + needed_h > MAX_CONTENT_Y:
+            break
+
+        # Gold bullet dot aligned with first line
+        draw.ellipse([bullet_x, y + 9, bullet_x + 20, y + 29], fill=AMBER_BULLET)
+        for tl in t_lines:
+            draw.text((text_x, y), tl, font=f_b_title, fill=TEXT_WHITE)
+            y += _text_h(draw, tl, f_b_title) + 6
+        for sl in s_lines:
+            draw.text((text_x, y), sl, font=f_b_sub, fill=TEXT_GREY)
+            y += _text_h(draw, sl, f_b_sub) + 6
+        y += 12 if dense else 18
+
+    _draw_disclaimer(draw)
     final = Image.alpha_composite(base, hud).convert("RGB")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     final.save(out_path, "PNG")
@@ -389,146 +653,377 @@ def render_scorecard_card(ticker: str, quarter: str, fy: str, data: dict, out_pa
 
 
 # ══════════════════════════════════════════════════════════════
-#  CARD 3: TAKEAWAY CARD (3.png)
+#  CARD 3: CALL TAKEAWAYS & VERDICT (3.png)
 # ══════════════════════════════════════════════════════════════
 
-def render_takeaway_card(ticker: str, data: dict, out_path: str, bg_image_path: str = None) -> str:
-    base = _build_cinematic_base(bg_image_path)
+def _normalize_takeaway_sections(ticker: str, data: dict) -> tuple[list[dict], dict | None]:
+    """
+    Convert modern `sections` + `bottom_callout` or legacy
+    `guidance` / `capital_return` / `sentiment_drivers` into uniform wrapped sections.
+    """
+    sections = data.get("sections") or []
+    bottom = data.get("bottom_callout")
+
+    if sections:
+        return sections[:2], bottom
+
+    # Legacy research.json fallback
+    legacy_sections = []
+    guide = data.get("guidance") or {}
+    guide_pts = guide.get("points") or []
+    if guide_pts:
+        g_verdict = str(guide.get("verdict", "")).strip()
+        heading = f"Guidance ({g_verdict.title()}):" if g_verdict else "Forward Guidance:"
+        legacy_sections.append({"heading": heading, "points": guide_pts[:3]})
+
+    cap = data.get("capital_return") or {}
+    cap_pts = []
+    if cap.get("details") or cap.get("title"):
+        cap_pts.append({
+            "title": str(cap.get("title", "Capital Return")),
+            "subtitle": str(cap.get("details") or cap.get("subtitle") or ""),
+        })
+
+    drivers = data.get("sentiment_drivers") or []
+    driver_pts = []
+    for d in drivers[:3]:
+        if isinstance(d, dict):
+            driver_pts.append({"title": d.get("title", d.get("text", "")), "subtitle": d.get("subtitle", "")})
+        else:
+            driver_pts.append({"title": str(d), "subtitle": ""})
+
+    if cap_pts or driver_pts:
+        legacy_sections.append({
+            "heading": "Call Highlights & Key Drivers:",
+            "points": (cap_pts + driver_pts)[:3],
+        })
+
+    if not bottom and data.get("verdict_banner"):
+        bottom = {"title": str(data["verdict_banner"]), "subtitle": str(cap.get("subtitle") or "")}
+
+    return legacy_sections[:2], bottom
+
+
+def render_takeaway_card(
+    ticker: str,
+    quarter: str,
+    fy: str,
+    data: dict,
+    out_path: str,
+    bg_image_path: str | None = None,
+) -> str:
+    base = _build_cinematic_base(bg_image_path, card_index=3)
     hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
     draw = ImageDraw.Draw(hud)
 
-    sub = data.get("subtitle", "The Verdict & Forward Outlook")
-    _draw_header(draw, ticker, "THE TAKEAWAY", sub)
+    sub = data.get("subtitle") or data.get("verdict_banner") or "The Verdict & Call Takeaways"
+    header_txt = f"{ticker.upper()} {quarter.upper()} {fy.upper()} · Call Takeaways"
+    y = _draw_header(draw, header_txt, sub) + 12
 
-    # 1. Summary Verdict Banner
-    banner_txt = data.get("verdict_banner", f"{ticker.upper()}: DOUBLE BEAT · OUTLOOK RAISED")
-    box_y1 = 350
-    draw.rounded_rectangle([75, box_y1, W - 75, box_y1 + 130], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-    font_ban = _load_font("bold", 42)
-    bbox_b = draw.textbbox((0, 0), banner_txt, font=font_ban)
-    draw.text(((W - (bbox_b[2] - bbox_b[0])) // 2, box_y1 + 42), banner_txt, font=font_ban, fill=BRAND_GOLD)
+    sections, bottom_callout = _normalize_takeaway_sections(ticker, data)
 
-    # 2. Guidance Section
-    y_curr = 515
-    guide = data.get("guidance", {})
-    guide_verdict = guide.get("verdict", "RAISED").upper()
-    is_guide_good = "CUT" not in guide_verdict
+    # Pre-measure bottom callout height so sections never crowd into it
+    bottom_reserve = 0
+    f_bot_t = _load_font("bold", 34)
+    f_bot_s = _load_font("regular", 27)
+    bot_t_lines: list[str] = []
+    bot_s_lines: list[str] = []
+    if isinstance(bottom_callout, dict) and (bottom_callout.get("title") or bottom_callout.get("subtitle")):
+        bot_t_lines = _wrap_text(draw, str(bottom_callout.get("title", "")), f_bot_t, INNER_TEXT_W, max_lines=2)
+        bot_s_lines = _wrap_text(draw, str(bottom_callout.get("subtitle", "")), f_bot_s, INNER_TEXT_W, max_lines=2)
+        bot_h_inner = (
+            sum(_text_h(draw, l, f_bot_t) + 8 for l in bot_t_lines)
+            + sum(_text_h(draw, l, f_bot_s) + 8 for l in bot_s_lines)
+            + (8 if bot_s_lines and bot_t_lines else 0)
+        )
+        bottom_reserve = bot_h_inner + 76
 
-    draw.rounded_rectangle([75, y_curr, W - 75, y_curr + 290], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-    font_sec = _load_font("bold", 38)
-    draw.text((110, y_curr + 25), "FORWARD GUIDANCE", font=font_sec, fill=TEXT_WHITE)
-    _draw_pill_badge(draw, guide_verdict, W - 280, y_curr + 20, positive=is_guide_good)
+    section_limit_y = MAX_CONTENT_Y - bottom_reserve - 20
 
-    font_b_title = _load_font("bold", 32)
-    font_b_sub   = _load_font("regular", 26)
+    total_pts = sum(len(s.get("points") or []) for s in sections)
+    dense = total_pts >= 6 or section_limit_y - y < 880
 
-    guide_pts = guide.get("points", [
-        {"title": "Fiscal year revenue outlook increased", "subtitle": "Reflecting explosive enterprise demand"},
-        {"title": "Operating margin expansion reaffirmed", "subtitle": "Disciplined cost leverage intact"}
-    ])
-    gy = y_curr + 90
-    for p in guide_pts[:2]:
-        title = p.get("title", "") if isinstance(p, dict) else str(p)
-        sub_text = p.get("subtitle", "") if isinstance(p, dict) else ""
-        bullet_col = GREEN_POSITIVE if is_guide_good else RED_NEGATIVE
-        draw.ellipse([110, gy + 8, 126, gy + 24], fill=bullet_col)
-        draw.text((145, gy), title, font=font_b_title, fill=TEXT_WHITE)
-        gy += 42
-        if sub_text:
-            draw.text((145, gy), sub_text, font=font_b_sub, fill=TEXT_GREY)
-            gy += 48
-        else:
-            gy += 14
+    f_sec_hdr = _load_font("bold", 36 if not dense else 34)
+    f_b_title = _load_font("bold", 31 if dense else 34)
+    f_b_sub = _load_font("regular", 25 if dense else 28)
 
-    # 3. Capital Return & Dividend Card
-    y_curr = 835
-    cap = data.get("capital_return", {})
-    cap_title = cap.get("title", "Capital Return & Balance Sheet")
-    cap_stats = cap.get("details", "Robust liquidity & cash flow generation")
-    cap_sub   = cap.get("subtitle", "")
+    bullet_x = MARGIN_X + 12
+    text_x = bullet_x + 36
+    text_max_w = W - MARGIN_X - text_x
 
-    draw.rounded_rectangle([75, y_curr, W - 75, y_curr + 180], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-    font_cap_t = _load_font("bold", 34)
-    bbox_ct = draw.textbbox((0, 0), cap_title, font=font_cap_t)
-    draw.text(((W - (bbox_ct[2] - bbox_ct[0])) // 2, y_curr + 25), cap_title, font=font_cap_t, fill=BRAND_GOLD)
+    for sec in sections:
+        heading = str(sec.get("heading", "")).strip()
+        pts = sec.get("points") or []
+        if heading and y + 60 < section_limit_y:
+            hw = _text_w(draw, heading, f_sec_hdr)
+            if hw > W - 2 * MARGIN_X:
+                f_hdr_fit = _fit_font(draw, heading, "bold", 34, 24, W - 2 * MARGIN_X)
+                hw = _text_w(draw, heading, f_hdr_fit)
+                draw.text(((W - hw) // 2, y), heading, font=f_hdr_fit, fill=TEXT_WHITE)
+                y += _text_h(draw, heading, f_hdr_fit) + 20
+            else:
+                draw.text(((W - hw) // 2, y), heading, font=f_sec_hdr, fill=TEXT_WHITE)
+                y += _text_h(draw, heading, f_sec_hdr) + 20
 
-    font_cap_s = _load_font("bold", 36)
-    bbox_cs = draw.textbbox((0, 0), cap_stats, font=font_cap_s)
-    draw.text(((W - (bbox_cs[2] - bbox_cs[0])) // 2, y_curr + 75), cap_stats, font=font_cap_s, fill=TEXT_WHITE)
+        for pt in pts[:4]:
+            title = pt.get("title", "") if isinstance(pt, dict) else str(pt)
+            sub_text = pt.get("subtitle", "") if isinstance(pt, dict) else ""
 
-    if cap_sub:
-        font_cap_sub = _load_font("regular", 26)
-        bbox_csub = draw.textbbox((0, 0), cap_sub, font=font_cap_sub)
-        draw.text(((W - (bbox_csub[2] - bbox_csub[0])) // 2, y_curr + 125), cap_sub, font=font_cap_sub, fill=TEXT_GREY)
+            t_lines = _wrap_text(draw, title, f_b_title, text_max_w, max_lines=2)
+            s_lines = _wrap_text(draw, sub_text, f_b_sub, text_max_w, max_lines=2) if sub_text else []
 
-    # 4. Sentiment Drivers
-    y_curr = 1045
-    draw.rounded_rectangle([75, y_curr, W - 75, y_curr + 420], radius=18, fill=CARD_BG_GLASS, outline=CARD_BORDER_GLASS, width=2)
-    draw.text((110, y_curr + 25), "KEY SENTIMENT DRIVERS", font=font_sec, fill=TEXT_WHITE)
+            needed_h = (
+                sum(_text_h(draw, l, f_b_title) + 6 for l in t_lines)
+                + sum(_text_h(draw, l, f_b_sub) + 6 for l in s_lines)
+                + (12 if dense else 18)
+            )
+            if y + needed_h > section_limit_y:
+                break
 
-    drivers = data.get("sentiment_drivers", [
-        "Executive management highlights multi-quarter backlog visibility",
-        "Neocloud and hyperscale clients racing to deploy compute clusters",
-        "Wall Street analyst sentiment upgrading price targets post-print"
-    ])
-    dy = y_curr + 85
-    for d in drivers[:3]:
-        d_text = d.get("text", "") if isinstance(d, dict) else str(d)
-        draw.ellipse([110, dy + 8, 126, dy + 24], fill=AMBER_BULLET)
-        draw.text((145, dy), d_text[:50], font=font_b_title, fill=TEXT_WHITE)
-        dy += 44
-        if len(d_text) > 50:
-            draw.text((145, dy), d_text[50:110], font=font_b_sub, fill=TEXT_GREY)
-            dy += 50
-        else:
-            dy += 20
+            draw.ellipse([bullet_x, y + 9, bullet_x + 20, y + 29], fill=AMBER_BULLET)
+            for tl in t_lines:
+                draw.text((text_x, y), tl, font=f_b_title, fill=TEXT_WHITE)
+                y += _text_h(draw, tl, f_b_title) + 6
+            for sl in s_lines:
+                draw.text((text_x, y), sl, font=f_b_sub, fill=TEXT_GREY)
+                y += _text_h(draw, sl, f_b_sub) + 6
+            y += 12 if dense else 18
 
-    _draw_disclaimer(draw, 1750)
+        y += 16 if dense else 24
+
+    # Bottom Watch / Executive Quote Callout Box
+    if bot_t_lines or bot_s_lines:
+        pad_y = 26
+        inner_h = (
+            sum(_text_h(draw, l, f_bot_t) + 8 for l in bot_t_lines)
+            + sum(_text_h(draw, l, f_bot_s) + 8 for l in bot_s_lines)
+            + (8 if bot_t_lines and bot_s_lines else 0)
+        )
+        box_h = pad_y * 2 + inner_h
+        box_y = min(max(y + 16, 1220), MAX_CONTENT_Y - box_h - 10)
+        draw.rounded_rectangle(
+            [MARGIN_X, box_y, W - MARGIN_X, box_y + box_h],
+            radius=18,
+            fill=CARD_BG_GLASS,
+            outline=CARD_BORDER_GLASS,
+            width=2,
+        )
+        cy = box_y + pad_y
+        for l in bot_t_lines:
+            lw = _text_w(draw, l, f_bot_t)
+            draw.text(((W - lw) // 2, cy), l, font=f_bot_t, fill=BRAND_GOLD)
+            cy += _text_h(draw, l, f_bot_t) + 8
+        if bot_t_lines and bot_s_lines:
+            cy += 8
+        for l in bot_s_lines:
+            lw = _text_w(draw, l, f_bot_s)
+            draw.text(((W - lw) // 2, cy), l, font=f_bot_s, fill=TEXT_LIGHT)
+            cy += _text_h(draw, l, f_bot_s) + 8
+
+    _draw_disclaimer(draw)
     final = Image.alpha_composite(base, hud).convert("RGB")
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     final.save(out_path, "PNG")
     return out_path
 
 
-def _generate_ai_background(prompt: str, target_path: str) -> bool:
-    """Generate a 9:16 vertical cinematic background using agy image-generator subagent."""
-    try:
-        from agents.gemini_client import _find_agy_executable
-        agy_bin = _find_agy_executable()
-        cmd = [
-            agy_bin, "--dangerously-skip-permissions", "-p",
-            f"Use your image-generator subagent to generate a 9:16 vertical (1080x1920) cinematic dark background image: '{prompt}', and save it to '{target_path}'."
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if os.path.isfile(target_path) and os.path.getsize(target_path) > 0:
-            print(f"   ✓ AI background generated: {target_path}")
-            return True
-        else:
-            print("   ⚠ AI image generation unavailable or quota-constrained; using procedural cinematic gradient.")
-            return False
-    except Exception as e:
-        print(f"   ⚠ AI background generation skipped ({e}); using procedural cinematic gradient.")
+# ══════════════════════════════════════════════════════════════
+#  BACKGROUND GENERATION (AI + PEXELS DARK FALLBACK)
+# ══════════════════════════════════════════════════════════════
+
+def _download_pexels_vertical_bg(query: str, target_path: str, page: int = 1, fallback_query: str = "") -> bool:
+    """Fallback to a dark/cinematic Pexels vertical photo if AI image generation hits quota."""
+    api_key = getattr(config, "PEXELS_API_KEY", "").strip()
+    if not api_key:
         return False
+    try:
+        import requests
+        queries_to_try = [q for q in (query, fallback_query, "dark abstract technology lights") if q]
+        photos = []
+        for q in queries_to_try:
+            r = requests.get(
+                "https://api.pexels.com/v1/search",
+                headers={"Authorization": api_key},
+                params={"query": q, "orientation": "portrait", "per_page": 8, "page": page},
+                timeout=12,
+            )
+            if not r.ok:
+                continue
+            photos = r.json().get("photos") or []
+            if photos:
+                break
+        if not photos:
+            return False
+        photo = photos[min(page - 1, len(photos) - 1)]
+        img_url = photo["src"].get("large2x") or photo["src"].get("original")
+        if not img_url:
+            return False
+        img_r = requests.get(img_url, timeout=20)
+        if not img_r.ok:
+            return False
+        os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
+        with open(target_path, "wb") as f:
+            f.write(img_r.content)
+        return os.path.isfile(target_path) and os.path.getsize(target_path) > 0
+    except Exception:
+        return False
+
+
+def _download_wikimedia_bg(queries: list[str], target_path: str) -> bool:
+    """Fallback to real CC/public photography from Wikimedia Commons when AI/Pexels are unavailable."""
+    try:
+        import io
+        import requests
+        for q in queries:
+            if not q:
+                continue
+            r = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": f"{q} filetype:bitmap",
+                    "gsrnamespace": 6,
+                    "gsrlimit": 6,
+                    "prop": "imageinfo",
+                    "iiprop": "url|size|mime",
+                    "iiurlwidth": 1920,
+                    "format": "json",
+                },
+                headers={"User-Agent": "ClipForge/1.0 (https://github.com/ClipForge)"},
+                timeout=12,
+            )
+            if not r.ok:
+                continue
+            pages = list(((r.json().get("query") or {}).get("pages") or {}).values())
+            pages.sort(key=lambda p: p.get("index", 999))
+            candidates = []
+            for p in pages:
+                ii = (p.get("imageinfo") or [{}])[0]
+                mime = ii.get("mime", "")
+                w, h = ii.get("width", 0) or 0, ii.get("height", 0) or 0
+                url = ii.get("thumburl") or ii.get("url") or ""
+                if mime in ("image/jpeg", "image/png") and w >= 800 and h >= 700 and url:
+                    candidates.append(url)
+            for url in candidates[:3]:
+                try:
+                    img_r = requests.get(url, headers={"User-Agent": "ClipForge/1.0"}, timeout=15)
+                    if not img_r.ok or len(img_r.content) < 20_000:
+                        continue
+                    img = Image.open(io.BytesIO(img_r.content)).convert("RGB")
+                    # Cover-crop to 1080x1920 & apply dark editorial color grade (desaturate + warm slate tint)
+                    iw, ih = img.size
+                    scale = max(W / iw, H / ih)
+                    nw, nh = int(round(iw * scale)), int(round(ih * scale))
+                    img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                    left, top = max(0, (nw - W) // 2), max(0, (nh - H) // 2)
+                    img = img.crop((left, top, left + W, top + H))
+                    arr = np.asarray(img, dtype=np.float32)
+                    luma = (arr[:, :, 0:1] * 0.299 + arr[:, :, 1:2] * 0.587 + arr[:, :, 2:3] * 0.114)
+                    # Blend 45% muted photo + 55% dark editorial tone
+                    graded = arr * 0.45 + luma * np.array([0.52, 0.56, 0.64], dtype=np.float32)[np.newaxis, np.newaxis, :] * 0.55
+                    graded *= 0.72
+                    os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
+                    Image.fromarray(np.clip(graded, 0, 255).astype(np.uint8), mode="RGB").save(target_path, "PNG")
+                    return True
+                except Exception:
+                    continue
+        return False
+    except Exception:
+        return False
+
+
+def _ensure_card_backgrounds(research_data: dict, output_dir: str, force: bool = False) -> list[str | None]:
+    """
+    Ensure 3 distinct backgrounds (bg_1.png, bg_2.png, bg_3.png) exist in output_dir.
+    Priority per card:
+      1. Existing bg_{i}.png (unless force=True)
+      2. AI image generation via agents.gemini_client.generate_image()
+      3. Distinct dark vertical Pexels photography tailored to the card role
+      4. Wikimedia Commons real editorial photography (muted/graded)
+      5. None -> _build_procedural_bg(card_index=i)
+    """
+    ticker = research_data.get("ticker", "STOCK")
+    company = research_data.get("company_name") or ticker
+    vtheme = research_data.get("visual_theme") or {}
+
+    default_prompts = {
+        1: (
+            f"9:16 vertical moody dusk editorial architectural photograph of {company} corporate campus or "
+            f"financial district in light rain, warm amber streetlights, upper two-thirds clean dark sky for text overlay, "
+            f"35mm documentary photography, no text, no words, no numbers"
+        ),
+        2: (
+            f"9:16 vertical dark editorial photograph inside {company} core operations data center server aisle "
+            f"with warm amber and cool steel depth lighting, dark unlit ceiling across top half for typography, "
+            f"shallow depth of field, no text, no words, no numbers"
+        ),
+        3: (
+            f"9:16 vertical dark studio photograph of {company} flagship hardware or architectural glass monoliths "
+            f"on dark obsidian surface, subtle warm amber rim light in lower third, clean black upper two-thirds, "
+            f"editorial product photography, no text, no words, no numbers"
+        ),
+    }
+
+    pexels_queries = {
+        1: (f"{company} corporate building night", "financial district skyline night dark"),
+        2: ("data center server aisle dark", "semiconductor microchip hardware dark"),
+        3: ("modern dark glass architecture night", "dark hardware studio lighting"),
+    }
+
+    wikimedia_queries = {
+        1: ["Lower Manhattan night skyline", "financial district skyscrapers night"],
+        2: ["server room racks", "data center server aisle"],
+        3: ["glass skyscraper night", "semiconductor microchip wafer", "San Francisco skyline night"],
+    }
+
+    from agents.gemini_client import generate_image
+
+    paths: list[str | None] = []
+    ai_quota_exhausted = False
+
+    for idx in (1, 2, 3):
+        bg_path = os.path.join(output_dir, f"bg_{idx}.png")
+        if os.path.isfile(bg_path) and os.path.getsize(bg_path) > 0 and not force:
+            paths.append(bg_path)
+            continue
+
+        prompt = vtheme.get(f"card{idx}_bg_prompt") or default_prompts[idx]
+        ok = False
+        if not ai_quota_exhausted:
+            print(f"   → Generating tailored background {idx}/3 for {ticker}…")
+            ok = generate_image(prompt, bg_path, aspect_ratio="9:16", target_size=(W, H))
+            if not ok:
+                ai_quota_exhausted = True
+
+        if not ok:
+            print(f"   → Trying Pexels dark vertical fallback for card {idx}…")
+            pq, fq = pexels_queries[idx]
+            ok = _download_pexels_vertical_bg(pq, bg_path, page=idx, fallback_query=fq)
+
+        if not ok:
+            print(f"   → Trying Wikimedia real-photo fallback for card {idx}…")
+            ok = _download_wikimedia_bg(wikimedia_queries[idx], bg_path)
+
+        paths.append(bg_path if ok and os.path.isfile(bg_path) else None)
+
+    return paths
 
 
 # ══════════════════════════════════════════════════════════════
 #  HIGH-LEVEL GENERATOR
 # ══════════════════════════════════════════════════════════════
 
-def generate_section_cards(research_data: dict, output_dir: str) -> dict:
+def generate_section_cards(research_data: dict, output_dir: str, force: bool = False) -> dict:
     """
     Generate the 3 section cards (1.png, 2.png, 3.png) into output_dir
     using verified financial data from research_data.
-    Option 2B:
-      - Automatically generates company-themed AI background if bg_1.png is missing
-      - Falls back to procedural cinematic dark gradient if offline or quota-constrained
-      - Composites sharp, modern glassmorphic HUD cards over them
     Returns mapping {1: path_1, 2: path_2, 3: path_3}.
     """
     os.makedirs(output_dir, exist_ok=True)
-    ticker  = research_data.get("ticker", "STOCK")
+    ticker = research_data.get("ticker", "STOCK")
     quarter = research_data.get("quarter", "Q3")
-    fy      = research_data.get("fy", "2026")
+    fy = research_data.get("fy", "2026")
 
     p1_data = research_data.get("price_trend", {})
     p2_data = research_data.get("scorecard", {})
@@ -538,31 +1033,11 @@ def generate_section_cards(research_data: dict, output_dir: str) -> dict:
     path_2 = os.path.join(output_dir, "2.png")
     path_3 = os.path.join(output_dir, "3.png")
 
-    # 1. Detect or automatically generate company-themed AI background
-    bg_1 = os.path.join(output_dir, "bg_1.png")
-    bg_2 = os.path.join(output_dir, "bg_2.png")
-    bg_3 = os.path.join(output_dir, "bg_3.png")
+    bg_1_path, bg_2_path, bg_3_path = _ensure_card_backgrounds(research_data, output_dir, force=force)
 
-    if not os.path.isfile(bg_1):
-        company = research_data.get("company_name", ticker)
-        bg_prompt = (
-            f"Cinematic 9:16 vertical (1080x1920) dark moody atmospheric aesthetic scene representing {company} ({ticker}), "
-            f"high-tech enterprise lighting, dramatic volumetric depth, sleek professional cinematic photography, no text, no words, no letters"
-        )
-        print(f"   → Generating company-themed AI background for {ticker}…")
-        _generate_ai_background(bg_prompt, bg_1)
-
-    # If bg_2 or bg_3 don't exist, visually inherit bg_1 if available
-    bg_1_path = bg_1 if os.path.isfile(bg_1) else None
-    bg_2_path = bg_2 if os.path.isfile(bg_2) else bg_1_path
-    bg_3_path = bg_3 if os.path.isfile(bg_3) else bg_1_path
-
-    if bg_1_path:
-        print(f"   → Compositing with cinematic AI background: {bg_1_path}")
-
-    render_price_trend_card(ticker, p1_data, path_1, bg_image_path=bg_1_path)
+    render_price_trend_card(ticker, quarter, fy, p1_data, path_1, bg_image_path=bg_1_path)
     render_scorecard_card(ticker, quarter, fy, p2_data, path_2, bg_image_path=bg_2_path)
-    render_takeaway_card(ticker, p3_data, path_3, bg_image_path=bg_3_path)
+    render_takeaway_card(ticker, quarter, fy, p3_data, path_3, bg_image_path=bg_3_path)
 
     print(f"   [OK] Rendered Beat or Miss cards: 1.png, 2.png, 3.png in {output_dir}")
     return {1: path_1, 2: path_2, 3: path_3}

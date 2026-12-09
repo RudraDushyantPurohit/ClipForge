@@ -30,6 +30,11 @@ def main():
                     help="Path to script.json override")
     ap.add_argument("--audio", default="",
                     help="Path to narration.mp3 override")
+    ap.add_argument("--regen-cards", action="store_true",
+                    help="Regenerate 1.png/2.png/3.png from output/<run>/research.json before rendering")
+    ap.add_argument("--device", default="",
+                    choices=["", "auto", "gpu", "cpu"],
+                    help="Render device toggle: auto (GPU if available), gpu (NVENC/CUDA), or cpu (libx264)")
     args = ap.parse_args()
     _vc._PROGRESS_EVERY = 5  # progress print every 5s of video
 
@@ -56,6 +61,17 @@ def main():
         sys.exit(f"script not found: {script_path} — run pipeline.py first")
     if not os.path.isfile(audio_path):
         sys.exit(f"audio not found: {audio_path} — run pipeline.py first")
+
+    if args.regen_cards:
+        research_path = os.path.join(target_out, "research.json")
+        if not os.path.isfile(research_path):
+            sys.exit(f"research.json not found for --regen-cards: {research_path}")
+        with open(research_path, encoding="utf-8") as f:
+            research = json.load(f)
+        from video.cards import generate_section_cards
+        os.makedirs(images_dir, exist_ok=True)
+        generate_section_cards(research, images_dir, force=True)
+
     if not images_dir or not os.path.isdir(images_dir):
         sys.exit(f"images dir not found: {images_dir}")
 
@@ -63,7 +79,7 @@ def main():
         script = json.load(f)
 
     image_map = _load_manual_images(script, images_dir)
-    out = create_video(script, audio_path, target_out, image_map)
+    out = create_video(script, audio_path, target_out, image_map, render_device=args.device or None)
     print(f"\n  [OK] Re-rendered: {os.path.abspath(out)}")
 
 
