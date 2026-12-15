@@ -26,6 +26,7 @@ youtube_token.pickle
 *.pkl
 
 # ── Generated output — large files ───────
+assets/
 output/
 output/images/
 *.mp4
@@ -50,3 +51,7 @@ desktop.ini
 # ── Logs ─────────────────────────────────
 *.log
 *.orig.bak
+
+# ── Agent harness files ──────────────────
+.claude/
+.codex/

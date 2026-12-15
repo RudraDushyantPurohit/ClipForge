@@ -14,6 +14,8 @@ def write_script(research: dict, video_type: str = "normal") -> dict:
     """
     if video_type == "shorts":
         return _write_shorts_script(research)
+    if "scorecard" in research or "price_trend" in research:
+        return _write_earnings_long_script(research)
 
     key_points_str = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(research["key_points"]))
 
@@ -185,27 +187,191 @@ IMPORTANT:
     return script
 
 
+def _write_earnings_long_script(research: dict) -> dict:
+    """
+    Generates a deep 6-8 minute earnings breakdown script (8 sections) covering
+    verified headline numbers, segment breakdowns, cash flow/one-offs, and
+    earnings call transcript takeaways & guidance.
+    """
+    key_points_str = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(research.get("key_points", [])))
+    ticker = research.get("ticker", "")
+    company = research.get("company_name", ticker)
+
+    prompt = f"""You are the lead financial scriptwriter for 'Beat or Miss', breaking down quarterly earnings into crisp plain-English analysis.
+
+Company: {company} ({ticker})
+Video topic: {research.get("topic", "")}
+Title: {research.get("video_title", "")}
+Core hook question: {research.get("hook_question", "")}
+Key points:
+{key_points_str}
+
+VERIFIED EARNINGS DATA:
+- Price Trend: {json.dumps(research.get("price_trend", {}))}
+- Scorecard (Headline & Segments): {json.dumps(research.get("scorecard", {}))}
+- Takeaway & Guidance: {json.dumps(research.get("takeaway", {}))}
+- Earnings Call Transcript & Quotes: {json.dumps(research.get("earnings_call", {}))}
+
+Write an authoritative, engaging 6-8 minute narrated script (8 sections) tailored specifically to {company}'s business model, segment dynamics, and earnings call commentary.
+- Never use generic filler; cite the exact segment figures, margins, CapEx/FCF, one-off items, and call quotes.
+- Each section needs 3 visually distinct Pexels image queries (image_query, image_query_2, image_query_3).
+
+Respond with ONLY a valid JSON object. No markdown fences:
+{{
+  "title": "{research['video_title']}",
+  "description": "{research.get('description', '')}",
+  "tags": {json.dumps(research.get('tags', []))},
+  "sections": [
+    {{
+      "id": 1,
+      "section_type": "hook",
+      "title": "Short punchy hook title",
+      "narration": "Open with the immediate beat/miss verdict, after-hours move, and the central paradox of this quarter. 3-4 punchy sentences.",
+      "image_query": "{company} corporate headquarters or stock chart reaction",
+      "image_query_2": "stock market trading monitors close up",
+      "image_query_3": "financial skyline dusk moody",
+      "bullet_points": [],
+      "caption_text": "The market reaction",
+      "duration_seconds": 25
+    }},
+    {{
+      "id": 2,
+      "section_type": "content",
+      "title": "The Headline Scorecard",
+      "narration": "Walk through exact Revenue and EPS vs consensus estimates, YoY growth, and how the stock traded into the print (YTD, 1M, 52-week range). 5-6 sentences.",
+      "image_query": "financial earnings report numbers analysis",
+      "image_query_2": "wall street analyst desk screens",
+      "image_query_3": "candlestick price chart close up",
+      "bullet_points": ["Revenue actual vs consensus", "EPS actual vs consensus", "Pre-print price setup"],
+      "caption_text": "Actual vs expectations",
+      "duration_seconds": 55
+    }},
+    {{
+      "id": 3,
+      "section_type": "content",
+      "title": "Inside the Segments",
+      "narration": "Break down the company's actual reporting segments, growth rates, deceleration/acceleration, and operating margins. 6-7 sentences.",
+      "image_query": "{company} core technology infrastructure",
+      "image_query_2": "cloud data center server racks",
+      "image_query_3": "enterprise software analytics screen",
+      "bullet_points": ["Core segment performance", "Growth engine segment", "Segment margin trends"],
+      "caption_text": "Where the growth came from",
+      "duration_seconds": 75
+    }},
+    {{
+      "id": 4,
+      "section_type": "re_hook",
+      "title": "Beneath the Surface",
+      "narration": "Open with a gear-shift ('But look closer at the cash flow statement...'). Explain the hidden driver: CapEx, Free Cash Flow, one-off charges/gains, or balance sheet shifts. 5-7 sentences.",
+      "image_query": "corporate financial statement audit close up",
+      "image_query_2": "semiconductor or data center construction scale",
+      "image_query_3": "abstract capital flow glowing lines",
+      "bullet_points": ["CapEx & Free Cash Flow", "One-off charges or adjustments"],
+      "caption_text": "What moved the needle",
+      "duration_seconds": 65
+    }},
+    {{
+      "id": 5,
+      "section_type": "content",
+      "title": "On the Earnings Call",
+      "narration": "Share what management actually said on the call: CEO/CFO remarks, specific quantitative guidance numbers, and what analysts pressed them on during Q&A. 6-7 sentences.",
+      "image_query": "executive earnings conference call boardroom",
+      "image_query_2": "financial microphone earnings briefing",
+      "image_query_3": "institutional investors reviewing notes",
+      "bullet_points": ["Forward guidance numbers", "Key CEO/CFO quote", "Analyst Q&A focus"],
+      "caption_text": "From the earnings call",
+      "duration_seconds": 75
+    }},
+    {{
+      "id": 6,
+      "section_type": "content",
+      "title": "Capital Returns & Balance Sheet",
+      "narration": "Cover dividends, share buybacks (or pauses), cash vs debt, and how management is funding growth. 4-5 sentences.",
+      "image_query": "institutional banking vault finance concept",
+      "image_query_2": "capital allocation chart dark screen",
+      "image_query_3": "modern financial district night",
+      "bullet_points": ["Dividends & buybacks", "Liquidity & capital priorities"],
+      "caption_text": "How shareholders get paid",
+      "duration_seconds": 45
+    }},
+    {{
+      "id": 7,
+      "section_type": "conclusion",
+      "title": "The Verdict & What to Watch",
+      "narration": "Synthesize the bull case vs bear case and give the exact 2-3 catalysts to watch next quarter. No stock picks or price targets. 4-5 sentences.",
+      "image_query": "sunrise over financial district skyline",
+      "image_query_2": "investor checking portfolio on tablet",
+      "image_query_3": "clean minimal dark compass concept",
+      "bullet_points": ["Bull case catalyst", "Key risk to watch", "Next-quarter benchmark"],
+      "caption_text": "The bottom line",
+      "duration_seconds": 45
+    }},
+    {{
+      "id": 8,
+      "section_type": "cta",
+      "title": "Beat or Miss",
+      "narration": "Not investment advice — always do your own due diligence. Subscribe to Beat or Miss for clear, verified earnings breakdowns, and drop which ticker you want covered next in the comments.",
+      "image_query": "financial market ticker lights bokeh",
+      "image_query_2": "clean studio workspace monitor",
+      "image_query_3": "night city financial skyline",
+      "bullet_points": [],
+      "caption_text": "Subscribe for verified earnings breakdowns",
+      "duration_seconds": 18
+    }}
+  ]
+}}"""
+
+    print("   → Writing Earnings Long-Form script with Gemini...")
+    raw = generate(prompt)
+    raw = re.sub(r"^```(?:json)?", "", raw).strip()
+    raw = re.sub(r"```$", "", raw).strip()
+
+    match = re.search(r"\{[\s\S]*\}", raw)
+    if not match:
+        raise ValueError(f"Earnings scriptwriter returned no JSON.\n\nRaw:\n{raw[:600]}")
+
+    script = json.loads(match.group())
+    if "sections" not in script or len(script["sections"]) < 4:
+        raise ValueError("Earnings script returned too few sections.")
+    return script
+
+
 def _write_shorts_script(research: dict) -> dict:
     """
     Generates a tight 50-60 second YouTube Shorts script (3 sections, vertical format).
     """
-    key_points_str = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(research["key_points"][:3]))
+    key_points_str = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(research.get("key_points", [])[:5]))
 
-    prompt = f"""You are a viral YouTube Shorts scriptwriter. You write punchy, addictive 50-60 second vertical videos.
+    earnings_fact_section = ""
+    if "scorecard" in research or "price_trend" in research:
+        earnings_fact_section = f"""
+VERIFIED FINANCIAL FACTS:
+- Price Trend: {json.dumps(research.get('price_trend', {}))}
+- Scorecard (Headline, Segments & Operating KPIs): {json.dumps(research.get('scorecard', {}))}
+- Takeaway (Story Sections, Guidance & Capital Return): {json.dumps(research.get('takeaway', {}))}
+- Earnings Call Transcript & Guidance: {json.dumps(research.get('earnings_call', {}))}
 
-Video topic: {research["topic"]}
-Title: {research["video_title"]}
+RULES FOR FINANCIAL SHORTS:
+- Section 1 (Hook/Verdict): Open with whether the quarter was a BEAT or MISS (or MIXED), the immediate stock price reaction, and the core tension (e.g., why the stock moved that way).
+- Section 2 (The Numbers + Segment Breakdown): Report exact Revenue and EPS vs consensus, PLUS at least 2 company-specific segment / KPI / cash-flow / one-off numbers (e.g., Cloud growth, Search, CapEx, FCF, one-off charges, backlog) — NOT just top-line revenue and EPS!
+- Section 3 (Call Takeaway / Guidance / CTA): Deliver at least 1 specific earnings-call takeaway or quantitative guidance number, the key watch item, and a punchy Beat or Miss subscribe CTA.
+"""
+
+    prompt = f"""You are a viral YouTube Shorts scriptwriter for the finance channel 'Beat or Miss'. You write punchy, addictive 50-60 second vertical videos.
+
+Video topic: {research.get("topic", "")}
+Title: {research.get("video_title", "")}
 Hook question: {research.get("hook_question", "")}
 Key points:
 {key_points_str}
-
+{earnings_fact_section}
 Write a GRIPPING 50-60 second Shorts script. Rules:
 - Hooks in the FIRST 3 words — no slow intros
 - Short, punchy sentences. Every second counts.
-- Vertical video style: one idea per second
-- End with a cliffhanger or question that forces them to follow/subscribe
-- 3 sections ONLY: hook (10-12s), revelation (30-35s), cta (8-10s)
-- Total narration must be 120-160 words maximum
+- Vertical video style: concrete verified numbers, zero fluff
+- End with a watch-item teaser or question that drives comments/subscribes
+- 3 sections ONLY: hook (10-12s), content (30-35s), cta (8-10s)
+- Total narration must be 130-165 words maximum
 - NEVER name the section in the title field — title is INTERNAL only, not shown on screen
 
 Respond with ONLY a valid JSON object. No markdown fences, no extra text:
@@ -219,11 +385,11 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 1,
       "section_type": "hook",
       "title": "hook_internal",
-      "narration": "Open with a jaw-dropping 1-sentence statement. Then the question. 2-3 punchy sentences MAX. About 30-35 words.",
-      "image_query": "dramatic space cosmos universe dark",
-      "image_query_2": "explosion supernova nebula vivid",
-      "image_query_3": "earth from space satellite view",
-      "image_query_4": "black hole gravitational waves",
+      "narration": "Open with the verdict and stock reaction, then the sharpest tension from the print. 2-3 punchy sentences MAX. About 30-35 words.",
+      "image_query": "financial stock chart reaction dark background",
+      "image_query_2": "trading desk monitors stock price move",
+      "image_query_3": "corporate glass building dusk",
+      "image_query_4": "stock ticker screen close up",
       "bullet_points": [],
       "caption_text": "",
       "duration_seconds": 12
@@ -232,11 +398,11 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 2,
       "section_type": "content",
       "title": "content_internal",
-      "narration": "The core mind-blowing fact, explained in 3-4 punchy sentences. No fluff. Drive home the ONE key insight. About 80-90 words.",
-      "image_query": "relevant scientific dramatic image cinematic",
-      "image_query_2": "laboratory science experiment glowing",
-      "image_query_3": "futuristic technology neon abstract",
-      "image_query_4": "human brain neuron synapse close up",
+      "narration": "Exact revenue & EPS vs consensus, followed by the key segment breakdowns, margins, CapEx/FCF, or one-off drivers that explain the quarter. 4-5 punchy sentences. About 85-100 words.",
+      "image_query": "data center server aisle glowing lights",
+      "image_query_2": "financial earnings spreadsheet metrics",
+      "image_query_3": "high tech semiconductor hardware",
+      "image_query_4": "corporate revenue breakdown chart",
       "bullet_points": [],
       "caption_text": "",
       "duration_seconds": 35
@@ -245,11 +411,11 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 3,
       "section_type": "cta",
       "title": "cta_internal",
-      "narration": "Drop one final mind-bending teaser, then tell them to follow for more facts that break their brain. 15-20 words.",
-      "image_query": "stars infinite cosmos night sky milky way",
-      "image_query_2": "galaxy spiral arms nebula purple",
-      "image_query_3": "universe deep field stars",
-      "image_query_4": "space telescope distant galaxies",
+      "narration": "Deliver the key earnings call takeaway or guidance number and what to watch next, then CTA to subscribe to Beat or Miss. 20-25 words.",
+      "image_query": "executive conference call boardroom",
+      "image_query_2": "financial district night skyline",
+      "image_query_3": "market analyst reviewing earnings call notes",
+      "image_query_4": "minimalist dark finance background",
       "bullet_points": [],
       "caption_text": "",
       "duration_seconds": 10
@@ -258,7 +424,7 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
 }}
 
 IMPORTANT:
-- Total narration across ALL sections: 120-160 words maximum
+- Total narration across ALL sections: 130-165 words maximum
 - Each section narration must be complete, broadcast-ready sentences
 - image_query and image_query_2/3/4 must all be DIFFERENT specific Pexels visual search strings
 - title fields are INTERNAL labels only — they are never shown on screen"""

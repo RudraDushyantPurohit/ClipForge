@@ -1,10 +1,11 @@
-"""Re-render the video from existing outputs with (new) manual images.
+"""Re-render the video from existing outputs with (new) manual images or cards.
 
-Skips research/script/narration — reuses output/script.json and
-output/narration.mp3 from the last pipeline run. Useful when you only
-changed the images.
+Skips research/script/narration — reuses script.json and narration.mp3
+from the specified run directory or output/.
 
-Run:  python rerender.py --images-dir "path/to/images"
+Run:
+    python rerender.py --run pep-q3-2026
+    python rerender.py --images-dir "assets/pep-q3-2026"
 """
 import argparse
 import json
@@ -20,27 +21,66 @@ from video.creator import create_video
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Re-render video with manual images")
-    ap.add_argument("--images-dir", required=True,
+    ap = argparse.ArgumentParser(description="Re-render video with manual images or section cards")
+    ap.add_argument("--run", default="",
+                    help="Run tag to re-render, e.g. 'pep-q3-2026' (looks in output/<run> and assets/<run>)")
+    ap.add_argument("--images-dir", default="",
                     help="Folder of per-section images (1.png, 2.png, ...)")
-    ap.add_argument("--script", default=os.path.join(config.OUTPUT_DIR, "script.json"))
-    ap.add_argument("--audio", default=os.path.join(config.OUTPUT_DIR, "narration.mp3"))
+    ap.add_argument("--script", default="",
+                    help="Path to script.json override")
+    ap.add_argument("--audio", default="",
+                    help="Path to narration.mp3 override")
+    ap.add_argument("--regen-cards", action="store_true",
+                    help="Regenerate 1.png/2.png/3.png from output/<run>/research.json before rendering")
+    ap.add_argument("--device", default="",
+                    choices=["", "auto", "gpu", "cpu"],
+                    help="Render device toggle: auto (GPU if available), gpu (NVENC/CUDA), or cpu (libx264)")
     args = ap.parse_args()
     _vc._PROGRESS_EVERY = 5  # progress print every 5s of video
 
-    if not os.path.isfile(args.script):
-        sys.exit(f"script not found: {args.script} — run pipeline.py first")
-    if not os.path.isfile(args.audio):
-        sys.exit(f"audio not found: {args.audio} — run pipeline.py first")
-    if not os.path.isdir(args.images_dir):
-        sys.exit(f"images dir not found: {args.images_dir}")
+    run_tag = args.run
+    if not run_tag and args.images_dir:
+        candidate = os.path.basename(os.path.normpath(args.images_dir))
+        if os.path.isdir(os.path.join(config.OUTPUT_DIR, candidate)):
+            run_tag = candidate
 
-    with open(args.script, encoding="utf-8") as f:
+    # Determine paths
+    if run_tag:
+        run_output = os.path.join(config.OUTPUT_DIR, run_tag)
+        script_path = args.script or os.path.join(run_output, "script.json")
+        audio_path  = args.audio  or os.path.join(run_output, "narration.mp3")
+        images_dir  = args.images_dir or os.path.join("assets", run_tag)
+        target_out  = run_output
+    else:
+        script_path = args.script or os.path.join(config.OUTPUT_DIR, "script.json")
+        audio_path  = args.audio  or os.path.join(config.OUTPUT_DIR, "narration.mp3")
+        images_dir  = args.images_dir
+        target_out  = config.OUTPUT_DIR
+
+    if not os.path.isfile(script_path):
+        sys.exit(f"script not found: {script_path} — run pipeline.py first")
+    if not os.path.isfile(audio_path):
+        sys.exit(f"audio not found: {audio_path} — run pipeline.py first")
+
+    if args.regen_cards:
+        research_path = os.path.join(target_out, "research.json")
+        if not os.path.isfile(research_path):
+            sys.exit(f"research.json not found for --regen-cards: {research_path}")
+        with open(research_path, encoding="utf-8") as f:
+            research = json.load(f)
+        from video.cards import generate_section_cards
+        os.makedirs(images_dir, exist_ok=True)
+        generate_section_cards(research, images_dir, force=True)
+
+    if not images_dir or not os.path.isdir(images_dir):
+        sys.exit(f"images dir not found: {images_dir}")
+
+    with open(script_path, encoding="utf-8") as f:
         script = json.load(f)
 
-    image_map = _load_manual_images(script, args.images_dir)
-    out = create_video(script, args.audio, config.OUTPUT_DIR, image_map)
-    print(f"\n  ✅ Re-rendered: {os.path.abspath(out)}")
+    image_map = _load_manual_images(script, images_dir)
+    out = create_video(script, audio_path, target_out, image_map, render_device=args.device or None)
+    print(f"\n  [OK] Re-rendered: {os.path.abspath(out)}")
 
 
 if __name__ == "__main__":

@@ -8,12 +8,16 @@ Shorts  : Fast-paced 1080×1920, image slideshow (cuts every 2-3 s),
 
 Runs fully offline: MoviePy 1.0.3 + Pillow + NumPy.
 """
-import os, re, math
+import os, re, math, shutil, subprocess
+from bisect import bisect_right
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageFilter
 from moviepy.editor import VideoClip, AudioFileClip, concatenate_videoclips
 
 import config
+
+_RESAMPLE_BILINEAR = getattr(Image, "Resampling", Image).BILINEAR
+_RESAMPLE_LANCZOS  = getattr(Image, "Resampling", Image).LANCZOS
 
 # ── globals (overwritten per call) ────────────────────────────
 W   = config.VIDEO_WIDTH
@@ -23,6 +27,113 @@ C   = config.COLORS
 
 # FIX: Font cache — load each (variant, size) pair once, not every frame.
 _font_cache: dict = {}
+_caption_patch_cache: dict = {}
+_brand_patch_cache: dict = {}
+_nvenc_probe_cache: bool | None = None
+_cuda_probe_cache: bool | None = None
+
+_NVENC_PRESET_MAP = {
+    "ultrafast": "p1",
+    "superfast": "p2",
+    "veryfast":  "p3",
+    "faster":    "p3",
+    "fast":      "p4",
+    "medium":    "p5",
+    "slow":      "p6",
+}
+
+
+def _resolve_ffmpeg_exe() -> str | None:
+    """Return FFmpeg executable path from imageio-ffmpeg or system PATH."""
+    try:
+        import imageio_ffmpeg
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and os.path.isfile(exe):
+            return exe
+    except Exception:
+        pass
+    return shutil.which("ffmpeg")
+
+
+def _probe_nvenc() -> bool:
+    """Run a 0.1s null encode test to verify NVIDIA NVENC actually works on this host."""
+    global _nvenc_probe_cache
+    if _nvenc_probe_cache is not None:
+        return _nvenc_probe_cache
+    ff = _resolve_ffmpeg_exe()
+    if not ff:
+        _nvenc_probe_cache = False
+        return False
+    try:
+        res = subprocess.run(
+            [
+                ff, "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "color=c=black:s=640x360:d=0.1",
+                "-c:v", "h264_nvenc", "-f", "null", "-",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        _nvenc_probe_cache = (res.returncode == 0)
+    except Exception:
+        _nvenc_probe_cache = False
+    return _nvenc_probe_cache
+
+
+def _probe_cuda_tensors() -> bool:
+    """Return True if PyTorch with CUDA is installed and detects an active GPU."""
+    global _cuda_probe_cache
+    if _cuda_probe_cache is not None:
+        return _cuda_probe_cache
+    try:
+        import torch
+        _cuda_probe_cache = bool(torch.cuda.is_available())
+    except Exception:
+        _cuda_probe_cache = False
+    return _cuda_probe_cache
+
+
+def _resolve_render_backend(render_device: str | None = None) -> dict:
+    """
+    Resolve effective render backend for ('auto', 'gpu', 'cpu').
+    Returns dict with mode, codec, preset, ffmpeg_params, threads, use_cuda.
+    """
+    raw = (render_device or getattr(config, "RENDER_DEVICE", "auto") or "auto").strip().lower()
+    requested = raw if raw in ("auto", "gpu", "cpu") else "auto"
+    cpu_preset = getattr(config, "RENDER_PRESET", "veryfast") or "veryfast"
+
+    cpu_cfg = {
+        "requested": requested,
+        "mode": "cpu",
+        "codec": "libx264",
+        "preset": cpu_preset,
+        "ffmpeg_params": ["-pix_fmt", "yuv420p"],
+        "threads": 4,
+        "use_cuda": False,
+    }
+
+    if requested == "cpu":
+        return cpu_cfg
+
+    has_nvenc = _probe_nvenc()
+    has_cuda = _probe_cuda_tensors()
+
+    if has_nvenc:
+        nv_preset = _NVENC_PRESET_MAP.get(cpu_preset.lower(), "p3")
+        return {
+            "requested": requested,
+            "mode": "gpu",
+            "codec": "h264_nvenc",
+            "preset": nv_preset,
+            "ffmpeg_params": ["-rc", "vbr", "-cq", "23", "-b:v", "0", "-pix_fmt", "yuv420p"],
+            "threads": 2,
+            "use_cuda": has_cuda,
+        }
+
+    if requested == "gpu":
+        print("   ⚠ GPU render requested (--device gpu), but h264_nvenc is unavailable on this host — falling back to CPU (libx264).")
+    return cpu_cfg
 
 
 # ══════════════════════════════════════════════════════════════
@@ -113,7 +224,8 @@ def _load_bg_image(path: str) -> np.ndarray | None:
 
 
 def _ken_burns(base: np.ndarray, t: float, duration: float,
-               zoom_start=None, zoom_end=None, pan_dir=(1, 0)) -> np.ndarray:
+               zoom_start=None, zoom_end=None, pan_dir=(1, 0),
+               cuda_tensor=None, pil_base: Image.Image | None = None) -> np.ndarray:
     zs = zoom_start or config.KB_ZOOM_START
     ze = zoom_end   or config.KB_ZOOM_END
     p  = t / max(duration, 0.001)
@@ -126,8 +238,95 @@ def _ken_burns(base: np.ndarray, t: float, duration: float,
     oy = int(max_y * 0.5 + max_y * 0.5 * pan_dir[1] * p)
     ox = max(0, min(ox, max_x))
     oy = max(0, min(oy, max_y))
+    if cuda_tensor is not None:
+        return _cuda_crop_resize(cuda_tensor, ox, oy, crop_w, crop_h)
+    if pil_base is not None:
+        return np.array(
+            pil_base.resize((W, H), _RESAMPLE_BILINEAR, box=(ox, oy, ox + crop_w, oy + crop_h)),
+            dtype=np.uint8,
+        )
     cropped = base[oy: oy + crop_h, ox: ox + crop_w]
-    return np.array(Image.fromarray(cropped).resize((W, H), Image.LANCZOS), dtype=np.uint8)
+    return np.array(Image.fromarray(cropped).resize((W, H), _RESAMPLE_BILINEAR), dtype=np.uint8)
+
+
+def _to_cuda_tensor(arr: np.ndarray):
+    """Upload (H, W, 3) uint8 image once to CUDA (1, 3, H, W) float32 tensor."""
+    import torch
+    t = torch.from_numpy(arr).to(device="cuda", dtype=torch.float32)
+    return t.permute(2, 0, 1).unsqueeze(0).contiguous()
+
+
+def _cuda_crop_resize_tensor(tensor_1chw, ox: int, oy: int, crop_w: int, crop_h: int):
+    """Crop + bilinear resize on GPU tensor, returning (1, 3, H, W) float32 tensor on CUDA."""
+    import torch
+    import torch.nn.functional as F
+    with torch.no_grad():
+        roi = tensor_1chw[:, :, oy: oy + crop_h, ox: ox + crop_w]
+        return F.interpolate(roi, size=(H, W), mode="bilinear", align_corners=False)
+
+
+def _cuda_crop_resize(tensor_1chw, ox: int, oy: int, crop_w: int, crop_h: int) -> np.ndarray:
+    """Crop + bilinear resize on GPU tensor and return (H, W, 3) uint8 NumPy array."""
+    out = _cuda_crop_resize_tensor(tensor_1chw, ox, oy, crop_w, crop_h)
+    return out[0].clamp_(0, 255).byte().permute(1, 2, 0).contiguous().cpu().numpy()
+
+
+def _pack_rgba_patch(strip: Image.Image, y0: int) -> dict | None:
+    """Trim transparent margins from an RGBA strip and precompute fast uint16 CPU blend arrays."""
+    bbox = strip.getbbox()
+    if bbox is None:
+        return None
+    bx0, by0, bx1, by1 = bbox
+    cropped = strip.crop(bbox)
+    arr = np.asarray(cropped, dtype=np.uint8)
+    alpha_u8 = arr[:, :, 3:4]
+    a_u16 = alpha_u8.astype(np.uint16)
+    a_u16[a_u16 == 255] = 256
+    inv_u16 = np.ascontiguousarray(256 - a_u16)
+    premul_u16 = np.ascontiguousarray(arr[:, :, :3].astype(np.uint16) * a_u16)
+    return {
+        "x0": bx0,
+        "x1": bx1,
+        "y0": y0 + by0,
+        "y1": y0 + by1,
+        "inv_u16": inv_u16,
+        "premul_u16": premul_u16,
+        "rgba_u8": np.ascontiguousarray(arr),
+        "cuda": None,
+    }
+
+
+def _blend_rgba_patch(frame_np: np.ndarray, patch_info: dict | None) -> np.ndarray:
+    """Alpha-blend a tightly bounded uint16 fixed-point patch onto frame_np in-place."""
+    if patch_info is None:
+        return frame_np
+    x0, x1 = patch_info["x0"], patch_info["x1"]
+    y0, y1 = patch_info["y0"], patch_info["y1"]
+    roi = frame_np[y0:y1, x0:x1].astype(np.uint16)
+    frame_np[y0:y1, x0:x1] = ((roi * patch_info["inv_u16"] + patch_info["premul_u16"]) >> 8).astype(np.uint8)
+    return frame_np
+
+
+def _blend_rgba_patch_cuda(frame_t, patch_info: dict | None):
+    """Alpha-blend a cached patch onto a CUDA (1, 3, H, W) float32 tensor in-place."""
+    if patch_info is None:
+        return frame_t
+    import torch
+    cuda_pair = patch_info.get("cuda")
+    if cuda_pair is None:
+        rgba = torch.from_numpy(patch_info["rgba_u8"]).to(device="cuda", dtype=torch.float32)
+        alpha = rgba[:, :, 3:4] / 255.0
+        premul = (rgba[:, :, :3] * alpha).permute(2, 0, 1).unsqueeze(0).contiguous()
+        inv_a = (1.0 - alpha).permute(2, 0, 1).unsqueeze(0).contiguous()
+        cuda_pair = (premul, inv_a)
+        patch_info["cuda"] = cuda_pair
+    premul_t, inv_t = cuda_pair
+    x0, x1 = patch_info["x0"], patch_info["x1"]
+    y0, y1 = patch_info["y0"], patch_info["y1"]
+    with torch.no_grad():
+        roi = frame_t[:, :, y0:y1, x0:x1]
+        roi.mul_(inv_t).add_(premul_t)
+    return frame_t
 
 
 def _apply_overlay(arr: np.ndarray, opacity: float = None) -> np.ndarray:
@@ -234,54 +433,92 @@ NORMAL_CAP_FG        = (255, 255, 255)
 NORMAL_CAP_MARGIN_B  = 90       # px from bottom (above progress bar)
 
 
-def _draw_normal_caption(frame: Image.Image, text: str) -> Image.Image:
+def _render_caption_patch(
+    text: str,
+    font_size: int,
+    bg_rgba: tuple,
+    fg_rgb: tuple,
+    max_w: int,
+    line_extra: int,
+    pad_x: int,
+    radius: int,
+    shadow_offset: int,
+    block_y_fn,
+    uppercase: bool = False,
+) -> tuple | None:
     """
-    Burn a subtitle cue into a normal (16:9) video frame.
-    Centred horizontally, positioned above the progress bar.
-    Uses the same pill-background approach as Shorts captions.
+    Render a tight horizontal RGBA strip (y0, y1, rgb_f32, alpha_f32) for a caption cue
+    and cache it by cue text and dimensions so identical frames do zero text drawing.
     """
     if not text or not text.strip():
-        return frame
+        return None
+    norm = text.upper() if uppercase else text
+    cache_key = (norm, font_size, W, H, uppercase)
+    if cache_key in _caption_patch_cache:
+        return _caption_patch_cache[cache_key]
 
-    base_rgba    = frame.convert("RGBA")
-    measure_draw = ImageDraw.Draw(base_rgba)
-    font         = _load_font("bold", NORMAL_CAP_FONT_SIZE)
-    max_w        = W - 200   # leave margins on both sides
-
-    # Wrap text — normal video uses Title Case, not ALL CAPS
-    lines  = _wrap_text(measure_draw, text, font, max_w)
-    line_h = NORMAL_CAP_FONT_SIZE + 8
-    pad    = 16
-
-    # Position: above progress bar and lower-third area
+    dummy = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    measure_draw = ImageDraw.Draw(dummy)
+    font = _load_font("bold", font_size)
+    lines = _wrap_text(measure_draw, norm, font, max_w)
+    line_h = font_size + line_extra
     block_h = len(lines) * line_h
-    block_y = H - NORMAL_CAP_MARGIN_B - block_h
+    block_y = block_y_fn(block_h)
 
-    # Build pill background
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    od      = ImageDraw.Draw(overlay)
+    y0 = max(0, block_y - 12 - shadow_offset)
+    y1 = min(H, block_y + block_h + 10 + shadow_offset)
+    patch_h = max(1, y1 - y0)
+
+    strip = Image.new("RGBA", (W, patch_h), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(strip)
+
     for i, line in enumerate(lines):
         bbox = measure_draw.textbbox((0, 0), line, font=font)
-        lw   = bbox[2] - bbox[0]
-        lx   = (W - lw) // 2
-        ly   = block_y + i * line_h
-        od.rounded_rectangle(
-            [lx - pad, ly - 4, lx + lw + pad, ly + line_h - 2],
-            radius=8, fill=NORMAL_CAP_BG,
+        lw = bbox[2] - bbox[0]
+        lx = (W - lw) // 2
+        ly = (block_y - y0) + i * line_h
+        sd.rounded_rectangle(
+            [lx - pad_x, ly - 6, lx + lw + pad_x, ly + line_h - 4],
+            radius=radius,
+            fill=bg_rgba,
         )
 
-    composited = Image.alpha_composite(base_rgba, overlay)
-    draw2      = ImageDraw.Draw(composited)
-
     for i, line in enumerate(lines):
-        bbox = draw2.textbbox((0, 0), line, font=font)
-        lw   = bbox[2] - bbox[0]
-        lx   = (W - lw) // 2
-        ly   = block_y + i * line_h
-        _shadow_text(draw2, (lx, ly), line, font,
-                     fill=NORMAL_CAP_FG, shadow_color=(0, 0, 0), shadow_offset=3)
+        bbox = measure_draw.textbbox((0, 0), line, font=font)
+        lw = bbox[2] - bbox[0]
+        lx = (W - lw) // 2
+        ly = (block_y - y0) + i * line_h
+        _shadow_text(sd, (lx, ly), line, font, fill=fg_rgb, shadow_color=(0, 0, 0), shadow_offset=shadow_offset)
 
-    return composited.convert("RGB")
+    result = _pack_rgba_patch(strip, y0)
+    _caption_patch_cache[cache_key] = result
+    return result
+
+
+def _get_normal_caption_patch(text: str) -> tuple | None:
+    return _render_caption_patch(
+        text=text,
+        font_size=NORMAL_CAP_FONT_SIZE,
+        bg_rgba=NORMAL_CAP_BG,
+        fg_rgb=NORMAL_CAP_FG,
+        max_w=W - 200,
+        line_extra=8,
+        pad_x=16,
+        radius=8,
+        shadow_offset=3,
+        block_y_fn=lambda bh: H - NORMAL_CAP_MARGIN_B - bh,
+        uppercase=False,
+    )
+
+
+def _draw_normal_caption(frame: Image.Image, text: str) -> Image.Image:
+    """Burn a subtitle cue into a normal (16:9) video frame using cached patch."""
+    patch = _get_normal_caption_patch(text)
+    if patch is None:
+        return frame
+    arr = np.array(frame, dtype=np.uint8)
+    _blend_rgba_patch(arr, patch)
+    return Image.fromarray(arr)
 
 
 # ══════════════════════════════════════════════════════════════
@@ -418,24 +655,25 @@ BROLL_XFADE_DUR = float(getattr(config, "BROLL_XFADE_DUR",  1.2))
 
 
 def _make_clip(section, duration, bg_images, section_num, total_sections,
-               pan_dir=(1, 0), captions: list = None, section_start_t: float = 0.0):
+               pan_dir=(1, 0), captions: list = None, section_start_t: float = 0.0,
+               use_cuda: bool = False):
     """
     Build a single section clip with:
       • B-roll image cycling every BROLL_INTERVAL seconds with smooth crossfade
       • Alternating Ken Burns direction per image for visual rhythm
       • On-screen title / bullets / narration overlay
-      • SRT subtitle cues burnt in at bottom-centre (36px, sentence-level sync)
+      • Cached SRT subtitle cues burnt in at bottom-centre (36px, sentence-level sync)
       • Progress bar
-
-    bg_images : list of np.ndarray (pre-loaded).  If empty, uses gradient.
-    captions  : full SRT cue list [{start, end, text}] for the whole video.
-    section_start_t : global timestamp (seconds) when this section begins —
-                      used to look up the correct SRT cue for local time t.
     """
     s_type  = section.get("section_type", "content")
     caption = section.get("caption_text", "")
     title   = section.get("title", "")
-    n_imgs  = len(bg_images) if bg_images else 0
+
+    # Pre-apply static overlay once per loaded B-roll image instead of per frame
+    prepped_imgs = [_apply_overlay(img) for img in (bg_images or [])]
+    n_imgs = len(prepped_imgs)
+    pil_imgs = [Image.fromarray(img) for img in prepped_imgs] if (not use_cuda and n_imgs > 0) else [None] * n_imgs
+    cuda_imgs = [_to_cuda_tensor(img) for img in prepped_imgs] if (use_cuda and n_imgs > 0) else [None] * n_imgs
 
     # Pan directions cycle per B-roll image for alternating motion
     BROLL_PAN_DIRS = [(1, 0), (-1, 0), (0, 1), (0, -1), (1, 1), (-1, -1)]
@@ -447,9 +685,9 @@ def _make_clip(section, duration, bg_images, section_num, total_sections,
             cur_idx   = int(slot) % n_imgs
             img_t     = t % BROLL_INTERVAL          # time within this image slot
             pan_cur   = BROLL_PAN_DIRS[cur_idx % len(BROLL_PAN_DIRS)]
-            cur_frame = _ken_burns(bg_images[cur_idx], img_t, BROLL_INTERVAL,
-                                   pan_dir=pan_cur)
-            cur_frame = _apply_overlay(cur_frame)
+            cur_frame = _ken_burns(prepped_imgs[cur_idx], img_t, BROLL_INTERVAL,
+                                   pan_dir=pan_cur, cuda_tensor=cuda_imgs[cur_idx],
+                                   pil_base=pil_imgs[cur_idx])
 
             # Crossfade into next image during last BROLL_XFADE_DUR seconds
             xfade_start = BROLL_INTERVAL - BROLL_XFADE_DUR
@@ -458,12 +696,10 @@ def _make_clip(section, duration, bg_images, section_num, total_sections,
                 alpha     = raw_a * raw_a * (3.0 - 2.0 * raw_a)   # smoothstep
                 next_idx  = (cur_idx + 1) % n_imgs
                 pan_next  = BROLL_PAN_DIRS[next_idx % len(BROLL_PAN_DIRS)]
-                # Anchor next image's Ken Burns to its own slot start time
-                # so zoom is continuous when it becomes the current image.
                 nxt_img_t = max(0.0, img_t - BROLL_INTERVAL)
-                nxt_frame = _ken_burns(bg_images[next_idx], nxt_img_t, BROLL_INTERVAL,
-                                       pan_dir=pan_next)
-                nxt_frame = _apply_overlay(nxt_frame)
+                nxt_frame = _ken_burns(prepped_imgs[next_idx], nxt_img_t, BROLL_INTERVAL,
+                                       pan_dir=pan_next, cuda_tensor=cuda_imgs[next_idx],
+                                       pil_base=pil_imgs[next_idx])
                 frame_np  = (cur_frame.astype(np.float32) * (1.0 - alpha) +
                              nxt_frame.astype(np.float32) * alpha).astype(np.uint8)
             else:
@@ -491,17 +727,18 @@ def _make_clip(section, duration, bg_images, section_num, total_sections,
             cap_alpha = min(1.0, (t - 1.5) / 0.6)
         frame = _draw_lower_third(frame, caption, cap_alpha, title)
 
-        # ── SRT subtitle cue (bottom-centre, 36px) ────────────────────────
-        if captions:
-            global_t  = section_start_t + t
-            srt_text  = _get_caption_at(captions, global_t)
-            if srt_text:
-                frame = _draw_normal_caption(frame, srt_text)
-
         # ── Progress bar ──────────────────────────────────────────────────
         draw2 = ImageDraw.Draw(frame)
         _draw_progress_bar(draw2, t / duration, section_num, total_sections)
-        return np.array(frame)
+
+        # ── Cached SRT subtitle cue (blended onto bottom slice) ───────────
+        out_np = np.array(frame, dtype=np.uint8)
+        if captions:
+            global_t = section_start_t + t
+            srt_text = _get_caption_at(captions, global_t)
+            if srt_text:
+                _blend_rgba_patch(out_np, _get_normal_caption_patch(srt_text))
+        return out_np
 
     return VideoClip(make_frame, duration=duration)
 
@@ -573,12 +810,7 @@ def _apply_vignette(arr: np.ndarray) -> np.ndarray:
     return np.clip(arr.astype(np.float32) * v, 0, 255).astype(np.uint8)
 
 
-def _zoom_pulse(base: np.ndarray, img_t: float, img_index: int = 0) -> np.ndarray:
-    """
-    Ken Burns effect per image: slow zoom-in + subtle alternating pan.
-    img_t    = time within current image slot (0 → SHORTS_IMG_DURATION).
-    img_index = used to alternate pan direction each image.
-    """
+def _zoom_pulse_box(img_t: float, img_index: int = 0) -> tuple[int, int, int, int]:
     progress = min(img_t / max(SHORTS_IMG_DURATION, 0.001), 1.0)
     scale    = 1.0 + 0.06 * progress          # 0 → 6% zoom
 
@@ -592,67 +824,86 @@ def _zoom_pulse(base: np.ndarray, img_t: float, img_index: int = 0) -> np.ndarra
     y0 = (H - crop_h) // 2
     x0 = max(0, min(x0, W - crop_w))
     y0 = max(0, min(y0, H - crop_h))
+    return x0, y0, crop_w, crop_h
+
+
+def _zoom_pulse(base: np.ndarray, img_t: float, img_index: int = 0,
+                cuda_tensor=None, pil_base: Image.Image | None = None,
+                return_tensor: bool = False):
+    """
+    Ken Burns effect per image: slow zoom-in + subtle alternating pan.
+    img_t    = time within current image slot (0 → SHORTS_IMG_DURATION).
+    img_index = used to alternate pan direction each image.
+    """
+    x0, y0, crop_w, crop_h = _zoom_pulse_box(img_t, img_index)
+    if cuda_tensor is not None:
+        if return_tensor:
+            return _cuda_crop_resize_tensor(cuda_tensor, x0, y0, crop_w, crop_h)
+        return _cuda_crop_resize(cuda_tensor, x0, y0, crop_w, crop_h)
+    if pil_base is not None:
+        return np.array(
+            pil_base.resize((W, H), _RESAMPLE_BILINEAR, box=(x0, y0, x0 + crop_w, y0 + crop_h)),
+            dtype=np.uint8,
+        )
     cropped = base[y0: y0 + crop_h, x0: x0 + crop_w]
-    return np.array(Image.fromarray(cropped).resize((W, H), Image.LANCZOS), dtype=np.uint8)
+    return np.array(Image.fromarray(cropped).resize((W, H), _RESAMPLE_BILINEAR), dtype=np.uint8)
+
+
+def _get_shorts_caption_patch(text: str) -> tuple | None:
+    return _render_caption_patch(
+        text=text,
+        font_size=CAP_FONT_SIZE,
+        bg_rgba=CAP_BG,
+        fg_rgb=CAP_FG,
+        max_w=W - 80,
+        line_extra=12,
+        pad_x=20,
+        radius=10,
+        shadow_offset=4,
+        block_y_fn=lambda _bh: int(H * 0.72),
+        uppercase=True,
+    )
+
+
+def _get_brand_strip_patch() -> tuple:
+    brand = "▶ " + config.CHANNEL_NAME.upper()
+    key = (brand, W, H)
+    if key in _brand_patch_cache:
+        return _brand_patch_cache[key]
+
+    font_brand = _load_font("bold", 30)
+    dummy = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+    dd = ImageDraw.Draw(dummy)
+    bbox = dd.textbbox((0, 0), brand, font=font_brand)
+    bw = bbox[2] - bbox[0]
+    bh = bbox[3] - bbox[1]
+    y0, y1 = 44, min(H, 56 + bh + 10)
+    strip = Image.new("RGBA", (W, y1 - y0), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(strip)
+    sd.text(((W - bw) // 2, 50 - y0), brand, font=font_brand, fill=(255, 255, 255, 160))
+    patch = _pack_rgba_patch(strip, y0)
+    _brand_patch_cache[key] = patch
+    return patch
 
 
 def _draw_shorts_caption(frame_img: Image.Image, text: str) -> Image.Image:
-    """
-    Burnt-in caption bar: bold text centred in the lower third,
-    on a semi-transparent dark pill background.
-
-    FIX: All compositing is done in RGBA throughout; a single .convert("RGB")
-    happens at the very end — removes the redundant double-conversion from
-    the original code.
-    """
-    if not text or not text.strip():
+    """Burnt-in caption bar using cached RGBA patch."""
+    patch = _get_shorts_caption_patch(text)
+    if patch is None:
         return frame_img
-
-    # Work in RGBA from the start
-    base_rgba = frame_img.convert("RGBA")
-
-    # Measure text before drawing
-    measure_draw = ImageDraw.Draw(base_rgba)
-    font         = _load_font("bold", CAP_FONT_SIZE)
-    max_w        = W - 80
-    lines        = _wrap_text(measure_draw, text.upper(), font, max_w)
-
-    line_h  = CAP_FONT_SIZE + 12
-    block_y = int(H * 0.72)     # sit in lower quarter of 9:16 frame
-    pad     = 20
-
-    # Build pill-background overlay
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    od      = ImageDraw.Draw(overlay)
-    for i, line in enumerate(lines):
-        bbox = measure_draw.textbbox((0, 0), line, font=font)
-        lw   = bbox[2] - bbox[0]
-        lx   = (W - lw) // 2
-        ly   = block_y + i * line_h
-        od.rounded_rectangle(
-            [lx - pad, ly - 6, lx + lw + pad, ly + line_h - 4],
-            radius=10, fill=CAP_BG,
-        )
-
-    # Composite pill onto frame (still RGBA)
-    composited = Image.alpha_composite(base_rgba, overlay)
-
-    # Draw text directly onto composited RGBA image
-    draw2 = ImageDraw.Draw(composited)
-    for i, line in enumerate(lines):
-        bbox = draw2.textbbox((0, 0), line, font=font)
-        lw   = bbox[2] - bbox[0]
-        lx   = (W - lw) // 2
-        ly   = block_y + i * line_h
-        _shadow_text(draw2, (lx, ly), line, font,
-                     fill=CAP_FG, shadow_color=(0, 0, 0), shadow_offset=4)
-
-    # Single conversion to RGB at the very end
-    return composited.convert("RGB")
+    arr = np.array(frame_img, dtype=np.uint8)
+    _blend_rgba_patch(arr, patch)
+    return Image.fromarray(arr)
 
 
-def _get_caption_at(captions: list, t_global: float) -> str:
+def _get_caption_at(captions: list, t_global: float, _index: tuple | None = None) -> str:
     """Return the caption text active at global time t_global (seconds)."""
+    if _index is not None:
+        starts, sorted_caps = _index
+        idx = bisect_right(starts, t_global) - 1
+        if idx >= 0 and sorted_caps[idx]["start"] <= t_global < sorted_caps[idx]["end"]:
+            return sorted_caps[idx]["text"]
+        return ""
     for cap in captions:
         if cap["start"] <= t_global < cap["end"]:
             return cap["text"]
@@ -663,15 +914,10 @@ _PROGRESS_EVERY = 0  # seconds of video between progress prints; 0 = silent
 
 
 def _build_shorts_clip(section_shots: list, sections: list, total_duration: float,
-                       captions: list) -> VideoClip:
+                       captions: list, use_cuda: bool = False) -> VideoClip:
     """
-    Section-aware Shorts builder.
-
-    Each section's image(s) stay on screen for the whole time that section
-    is narrated — timing estimated from word counts, scaled to the true
-    audio duration — instead of a fixed 2.5 s rotation looping all images.
-    Visuals are shown clearly with only a light dim so charts stay readable;
-    a short crossfade eases the handoff between sections.
+    Section-aware Shorts builder with pre-baked dim/vignette, cached overlays,
+    and full-GPU CUDA composition when PyTorch CUDA is available.
     """
     # ── Section time windows: proportional to narration word counts ──
     words   = [max(1, len(s.get("narration", "").split())) for s in sections]
@@ -683,17 +929,38 @@ def _build_shorts_clip(section_shots: list, sections: list, total_duration: floa
     XFADE = 0.6   # crossfade seconds at each section boundary
     DIM   = 0.15  # light dim — keeps charts/text clearly readable
 
+    # Pre-bake dim + vignette once per shot image (eliminates 6.2M float ops per frame)
+    prepped_sections = []
+    pil_sections = []
+    cuda_sections = []
+    for shots in section_shots:
+        p_shots = [_apply_vignette(_apply_overlay(img, opacity=DIM)) for img in shots]
+        prepped_sections.append(p_shots)
+        pil_sections.append([Image.fromarray(img) for img in p_shots] if (not use_cuda and p_shots) else [None] * len(p_shots))
+        cuda_sections.append([_to_cuda_tensor(img) for img in p_shots] if (use_cuda and p_shots) else [None] * len(p_shots))
+
+    brand_patch = _get_brand_strip_patch()
+    cap_index = None
+    if captions:
+        sorted_caps = sorted(captions, key=lambda c: c["start"])
+        cap_index = ([c["start"] for c in sorted_caps], sorted_caps)
+
     def _section_at(t):
         for i in range(len(sections)):
             if t < bounds[i + 1]:
                 return i
         return len(sections) - 1
 
-    def _render_shot(shots, t_local, idx):
-        img = shots[int(t_local / 4.0) % len(shots)] if len(shots) > 1 else shots[0]
-        frame = _zoom_pulse(img, t_local, idx)
-        frame = _apply_overlay(frame, opacity=DIM)
-        return _apply_vignette(frame)
+    def _render_shot(shots, p_shots, c_shots, t_local, idx, return_tensor=False):
+        shot_idx = int(t_local / 4.0) % len(shots) if len(shots) > 1 else 0
+        return _zoom_pulse(
+            shots[shot_idx],
+            t_local,
+            idx,
+            cuda_tensor=c_shots[shot_idx],
+            pil_base=p_shots[shot_idx],
+            return_tensor=return_tensor,
+        )
 
     def make_frame(t):
         i = _section_at(t)
@@ -702,39 +969,52 @@ def _build_shorts_clip(section_shots: list, sections: list, total_duration: floa
             if tick != make_frame._last_tick:
                 make_frame._last_tick = tick
                 print(f"   … render t={t:.0f}s / {total_duration:.0f}s", flush=True)
-        t0    = bounds[i]
-        shots = section_shots[i] if i < len(section_shots) else []
-        if shots:
-            frame_np = _render_shot(shots, t - t0, i)
-            # ease in from the previous section's visual at the boundary
+        t0      = bounds[i]
+        shots   = prepped_sections[i] if i < len(prepped_sections) else []
+        p_shots = pil_sections[i] if i < len(pil_sections) else []
+        c_shots = cuda_sections[i] if i < len(cuda_sections) else []
+        cap_text = _get_caption_at(captions, t, cap_index) if captions else ""
+        cap_patch = _get_shorts_caption_patch(cap_text) if cap_text else None
+
+        if shots and use_cuda:
+            frame_t = _render_shot(shots, p_shots, c_shots, t - t0, i, return_tensor=True)
             if t - t0 < XFADE and i > 0:
-                prev = section_shots[i - 1]
+                prev = prepped_sections[i - 1]
+                prev_p = pil_sections[i - 1]
+                prev_c = cuda_sections[i - 1]
                 if prev:
                     prev_dur = t0 - bounds[i - 1]
                     a = (t - t0) / XFADE
                     a = a * a * (3.0 - 2.0 * a)  # smoothstep
-                    pf = _render_shot(prev, prev_dur, i - 1)
+                    pf_t = _render_shot(prev, prev_p, prev_c, prev_dur, i - 1, return_tensor=True)
+                    frame_t.mul_(a).add_(pf_t, alpha=1.0 - a)
+            if cap_patch is not None:
+                _blend_rgba_patch_cuda(frame_t, cap_patch)
+            _blend_rgba_patch_cuda(frame_t, brand_patch)
+            return frame_t[0].clamp_(0, 255).byte().permute(1, 2, 0).contiguous().cpu().numpy()
+
+        if shots:
+            frame_np = _render_shot(shots, p_shots, c_shots, t - t0, i)
+            # ease in from the previous section's visual at the boundary
+            if t - t0 < XFADE and i > 0:
+                prev = prepped_sections[i - 1]
+                prev_p = pil_sections[i - 1]
+                prev_c = cuda_sections[i - 1]
+                if prev:
+                    prev_dur = t0 - bounds[i - 1]
+                    a = (t - t0) / XFADE
+                    a = a * a * (3.0 - 2.0 * a)  # smoothstep
+                    pf = _render_shot(prev, prev_p, prev_c, prev_dur, i - 1)
                     frame_np = (frame_np.astype(np.float32) * a +
                                 pf.astype(np.float32) * (1.0 - a)).astype(np.uint8)
         else:
             frame_np = _gradient_bg(t)
 
-        frame = Image.fromarray(frame_np)
-
-        # ── Captions ─────────────────────────────────────────
-        cap_text = _get_caption_at(captions, t)
-        frame    = _draw_shorts_caption(frame, cap_text)
-
-        # ── Top brand strip ──────────────────────────────────
-        draw       = ImageDraw.Draw(frame)
-        font_brand = _load_font("bold", 30)
-        brand      = "▶ " + config.CHANNEL_NAME.upper()
-        bbox       = draw.textbbox((0, 0), brand, font=font_brand)
-        bw         = bbox[2] - bbox[0]
-        draw.text(((W - bw) // 2, 50), brand, font=font_brand,
-                  fill=(255, 255, 255, 160))
-
-        return np.array(frame)
+        # ── Cached captions + cached top brand strip ───────────
+        if cap_patch is not None:
+            _blend_rgba_patch(frame_np, cap_patch)
+        _blend_rgba_patch(frame_np, brand_patch)
+        return frame_np
 
     make_frame._last_tick = -1
     return VideoClip(make_frame, duration=total_duration)
@@ -746,19 +1026,25 @@ def _build_shorts_clip(section_shots: list, sections: list, total_duration: floa
 # ══════════════════════════════════════════════════════════════
 
 def create_video(script: dict, audio_path: str, output_dir: str,
-                 image_map: dict = None, video_type: str = "normal") -> str:
+                 image_map: dict = None, video_type: str = "normal",
+                 render_device: str | None = None) -> str:
     """
     Assembles the final video.
     image_map for Shorts: {section_id: [path, path, …]}
     image_map for Normal: {section_id: path | None}
     video_type: "normal" | "shorts"
+    render_device: "auto" | "gpu" | "cpu" | None (defaults to config.RENDER_DEVICE)
     """
     global W, H, FPS
 
-    # Clear font cache when dimensions change (Shorts vs Normal have different
-    # optimal sizes, but the same font object can be shared across renders).
+    # Clear caches when dimensions change
     _font_cache.clear()
     _vignette_cache.clear()
+    _caption_patch_cache.clear()
+    _brand_patch_cache.clear()
+
+    backend = _resolve_render_backend(render_device)
+    use_cuda = backend["use_cuda"]
 
     # Refresh B-roll constants from config each render (picks up GUI changes)
     global BROLL_INTERVAL, BROLL_XFADE_DUR
@@ -774,6 +1060,7 @@ def create_video(script: dict, audio_path: str, output_dir: str,
     # ── SHORTS PATH ────────────────────────────────────────────
     if is_shorts:
         print(f"\n   Building Shorts ({W}×{H}, {FPS} fps) …")
+        print(f"   → Render backend: {backend['mode'].upper()} ({backend['codec']}, preset={backend['preset']}, cuda_frames={use_cuda})")
 
         # Per-section image lists — kept section-aware so each visual shows
         # while its own section is narrated (not a blind rotation loop)
@@ -815,7 +1102,7 @@ def create_video(script: dict, audio_path: str, output_dir: str,
         total_dur  = audio.duration
         print(f"   → Audio duration: {total_dur:.1f}s")
 
-        final = _build_shorts_clip(section_shots, script["sections"], total_dur, captions)
+        final = _build_shorts_clip(section_shots, script["sections"], total_dur, captions, use_cuda=use_cuda)
         final = final.set_audio(audio)
 
         output_path = os.path.join(output_dir, "final_short.mp4")
@@ -833,6 +1120,7 @@ def create_video(script: dict, audio_path: str, output_dir: str,
         else:
             print("   → No SRT captions — subtitles will be disabled for this render.")
 
+        print(f"   → Render backend: {backend['mode'].upper()} ({backend['codec']}, preset={backend['preset']}, cuda_frames={use_cuda})")
         print(f"\n   Building {total_sections} section clips (B-roll cycling every {BROLL_INTERVAL:.0f}s):")
         clips           = []
         section_start_t = 0.0   # running global timestamp for SRT lookup
@@ -859,7 +1147,8 @@ def create_video(script: dict, audio_path: str, output_dir: str,
                 print(f"          ⚠ no images for section {section['id']} — gradient fallback")
 
             clip = _make_clip(section, duration, bg_images, i + 1, total_sections,
-                              captions=captions, section_start_t=section_start_t)
+                              captions=captions, section_start_t=section_start_t,
+                              use_cuda=use_cuda)
             clips.append(clip)
             section_start_t += duration   # advance global timestamp
 
@@ -880,19 +1169,58 @@ def create_video(script: dict, audio_path: str, output_dir: str,
 
     # ── EXPORT ─────────────────────────────────────────────────
     total_secs = int(final.duration)
-    print(f"\n   → Rendering {total_secs // 60}m {total_secs % 60}s video…")
-    print(f"      (~{max(1, total_secs // 10)} min — go get a coffee ☕)\n")
+    print(f"\n   → Rendering {total_secs // 60}m {total_secs % 60}s video [{backend['codec']}]…")
 
-    final.write_videofile(
-        output_path,
-        fps=FPS,
-        codec="libx264",
-        audio_codec="aac",
-        threads=4,
-        preset=getattr(config, "RENDER_PRESET", "ultrafast"),
-        verbose=False,
-        logger=None,
-    )
+    try:
+        try:
+            final.write_videofile(
+                output_path,
+                fps=FPS,
+                codec=backend["codec"],
+                audio_codec="aac",
+                threads=backend["threads"],
+                preset=backend["preset"],
+                ffmpeg_params=backend["ffmpeg_params"],
+                verbose=False,
+                logger=None,
+                remove_temp=True,
+            )
+        except Exception as enc_err:
+            if backend["codec"] != "libx264":
+                cpu_preset = getattr(config, "RENDER_PRESET", "veryfast") or "veryfast"
+                print(f"   ⚠ {backend['codec']} encode failed ({enc_err}) — retrying with CPU libx264…")
+                final.write_videofile(
+                    output_path,
+                    fps=FPS,
+                    codec="libx264",
+                    audio_codec="aac",
+                    threads=4,
+                    preset=cpu_preset,
+                    ffmpeg_params=["-pix_fmt", "yuv420p"],
+                    verbose=False,
+                    logger=None,
+                    remove_temp=True,
+                )
+            else:
+                raise
+    finally:
+        try:
+            final.close()
+        except Exception:
+            pass
+        if "audio" in locals() and audio is not None:
+            try:
+                audio.close()
+            except Exception:
+                pass
+
+    # Clean up any leftover temporary audio files left by MoviePy on Windows
+    for item in os.listdir("."):
+        if "TEMP_MPY" in item:
+            try:
+                os.remove(item)
+            except Exception:
+                pass
 
     size_mb = os.path.getsize(output_path) // (1024 * 1024)
     print(f"\n   ✅ Video rendered: {output_path} ({size_mb} MB)")

@@ -58,6 +58,10 @@ VOICE_PITCH = "-3Hz"    # slightly deeper = more cinematic
 # ─────────────────────────────────────────
 GEMINI_MODEL = "gemini-3.8-flash"
 
+# LLM Backend: "agy" (Antigravity CLI in terminal, no API key required) or "gemini_api"
+LLM_BACKEND = os.getenv("LLM_BACKEND", "agy")
+AGY_MODEL   = os.getenv("AGY_MODEL", "gemini-3.8-flash-high")
+
 # ─────────────────────────────────────────
 #  Video Dimensions
 # ─────────────────────────────────────────
@@ -83,9 +87,12 @@ CROSSFADE_DURATION = 0.7
 BROLL_INTERVAL  = 10.0   # seconds each image stays on screen
 BROLL_XFADE_DUR =  1.2   # crossfade duration (must be < BROLL_INTERVAL)
 
-# Render quality preset (ffmpeg libx264)
+# Render quality preset (ffmpeg libx264 / nvenc)
 # "ultrafast" = fastest/largest  |  "veryfast" = recommended  |  "medium" = best quality
-RENDER_PRESET = "ultrafast"
+RENDER_PRESET = "veryfast" # "ultrafast"
+
+# Render device toggle: "auto" (GPU if available, else CPU) | "gpu" | "cpu"
+RENDER_DEVICE = os.getenv("RENDER_DEVICE", "auto")
 
 # Overlay opacity: lower = more image visible but text harder to read (0–1)
 OVERLAY_OPACITY = 0.62

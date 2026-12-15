@@ -298,7 +298,19 @@ def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "norm
         # ── Images ────────────────────────────────────────────
         if "images" in steps:
             _stage("images", "running")
-            image_map = download_images(script, config.OUTPUT_DIR)
+            is_earnings = "scorecard" in research or "price_trend" in research
+            if is_earnings and video_type == "shorts":
+                from agents.researcher import extract_earnings_tags
+                from pipeline import _load_manual_images
+                from video.cards import generate_section_cards
+
+                tags = extract_earnings_tags(topic_override or research.get("topic", ""))
+                run_tag = f"{tags[0].lower()}-{tags[1].lower()}-{tags[2].lower()}" if tags else "earnings"
+                cards_dir = os.path.join("assets", run_tag)
+                generate_section_cards(research, cards_dir)
+                image_map = _load_manual_images(script, cards_dir)
+            else:
+                image_map = download_images(script, config.OUTPUT_DIR)
             _state["image_map"] = image_map
             _stage("images", "done")
         else:
@@ -360,7 +372,8 @@ def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "norm
             image_map_int = {int(k): v for k, v in _state["image_map"].items()}
             video_path = create_video(
                 script, final_audio_path, config.OUTPUT_DIR, image_map_int,
-                video_type=video_type
+                video_type=video_type,
+                render_device=getattr(config, "RENDER_DEVICE", "auto"),
             )
             _state["video_path"] = video_path
             _stage("video", "done")
@@ -681,6 +694,8 @@ def upload():
 @app.route("/api/settings")
 def get_settings():
     return jsonify({
+        "llm_backend":     getattr(config, "LLM_BACKEND", "agy"),
+        "agy_model":       getattr(config, "AGY_MODEL", "gemini-3.8-flash-high"),
         "gemini_key":      config.GEMINI_API_KEY,
         "pexels_key":      config.PEXELS_API_KEY,
         "music_enabled":   getattr(config, "MUSIC_ENABLED", True),
@@ -699,6 +714,7 @@ def get_settings():
         "broll_interval":  getattr(config, "BROLL_INTERVAL",  10.0),
         "broll_xfade":     getattr(config, "BROLL_XFADE_DUR",  1.2),
         "render_preset":   getattr(config, "RENDER_PRESET", "ultrafast"),
+        "render_device":   getattr(config, "RENDER_DEVICE", "auto"),
         "banned_topics":   load_banned_topics(),
     })
 
@@ -707,6 +723,8 @@ def save_settings():
     body = request.get_json(force=True) or {}
     # Update live config object
     m = {
+        "llm_backend":   "LLM_BACKEND",
+        "agy_model":     "AGY_MODEL",
         "gemini_key":    "GEMINI_API_KEY",
         "pexels_key":    "PEXELS_API_KEY",
         "music_enabled": "MUSIC_ENABLED",
@@ -724,6 +742,7 @@ def save_settings():
         "broll_interval":"BROLL_INTERVAL",
         "broll_xfade":   "BROLL_XFADE_DUR",
         "render_preset": "RENDER_PRESET",
+        "render_device": "RENDER_DEVICE",
     }
     for k, attr in m.items():
         if k in body:
@@ -757,6 +776,7 @@ def save_settings():
             "BROLL_INTERVAL":    body.get("broll_interval"),
             "BROLL_XFADE_DUR":   body.get("broll_xfade"),
             "RENDER_PRESET":     body.get("render_preset"),
+            "RENDER_DEVICE":     body.get("render_device"),
         }
         for attr, val in patches.items():
             if val is None: continue
