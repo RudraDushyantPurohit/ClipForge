@@ -64,6 +64,22 @@ _font_cache: dict[tuple[str, int], ImageFont.FreeTypeFont] = {}
 _vignette_mask_cache: np.ndarray | None = None
 
 
+def _accent_color(visual_theme: dict | None) -> tuple[int, int, int]:
+    """Use a readable brand accent, or retain the existing channel color."""
+    palette = (visual_theme or {}).get("palette") or {}
+    value = palette.get("accent", "") if isinstance(palette, dict) else ""
+    if not isinstance(value, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", value):
+        return BRAND_GOLD
+    color = tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
+    def luminance(rgb):
+        values = [c / 255 for c in rgb]
+        values = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in values]
+        return 0.2126 * values[0] + 0.7152 * values[1] + 0.0722 * values[2]
+    while (luminance(color) + 0.05) / (luminance(BG_COLOR) + 0.05) < 4.5:
+        color = tuple(min(255, c + 8) for c in color)
+    return color
+
+
 # ══════════════════════════════════════════════════════════════
 #  TYPOGRAPHY & LAYOUT HELPERS
 # ══════════════════════════════════════════════════════════════
@@ -208,10 +224,9 @@ def _verdict_color(verdict: str, positive_hint: bool | None = None) -> tuple[int
 def _get_vertical_scrim() -> np.ndarray:
     """
     Top-heavy vertical dark scrim (H, W, 1) float32 in [0, 1]:
-    - Top header (0..320): ~0.82 dark overlay for crisp header contrast
-    - Upper-mid (320..1220): ~0.62–0.68 dark overlay for clean HUD text
-    - Lower visual window (1220..1680): ~0.36–0.46 overlay so background art glows
-    - Bottom disclaimer (1680..1920): ~0.76 dark overlay
+    - Header and upper text: dark enough for text while retaining scene detail.
+    - Lower visual window: lighter treatment to reveal the photograph.
+    - Bottom disclaimer: darker treatment for the small print.
     """
     global _vignette_mask_cache
     if _vignette_mask_cache is not None:
@@ -220,12 +235,12 @@ def _get_vertical_scrim() -> np.ndarray:
     ys = np.linspace(0.0, 1.0, H, dtype=np.float32)
     # Piecewise smooth darkness curve along vertical axis
     anchors_y = np.array([0.0, 0.16, 0.45, 0.62, 0.84, 0.92, 1.0], dtype=np.float32)
-    anchors_a = np.array([0.86, 0.74, 0.72, 0.56, 0.38, 0.74, 0.86], dtype=np.float32)
+    anchors_a = np.array([0.74, 0.66, 0.62, 0.49, 0.30, 0.66, 0.78], dtype=np.float32)
     col_alpha = np.interp(ys, anchors_y, anchors_a)[:, np.newaxis]
 
     # Slight horizontal edge vignette
     xs = np.linspace(-1.0, 1.0, W, dtype=np.float32)
-    edge_darken = (np.abs(xs) ** 2.2) * 0.14
+    edge_darken = (np.abs(xs) ** 2.2) * 0.08
     mask = np.clip(col_alpha + edge_darken[np.newaxis, :], 0.0, 0.92)
     _vignette_mask_cache = mask[:, :, np.newaxis]
     return _vignette_mask_cache
@@ -301,6 +316,7 @@ def _draw_header(
     draw: ImageDraw.ImageDraw,
     headline_title: str,
     subtitle: str = "",
+    accent: tuple[int, int, int] = BRAND_GOLD,
 ) -> int:
     """
     Draw the clean Muse-style Beat or Miss header:
@@ -313,7 +329,7 @@ def _draw_header(
     font_brand = _load_font("bold", 64)
     brand = "BEAT OR MISS"
     bw = _text_w(draw, brand, font_brand)
-    draw.text(((W - bw) // 2, y), brand, font=font_brand, fill=BRAND_GOLD)
+    draw.text(((W - bw) // 2, y), brand, font=font_brand, fill=accent)
     y += _text_h(draw, brand, font_brand) + 18
 
     font_title = _fit_font(draw, headline_title, "bold", 50, 32, W - 2 * MARGIN_X)
@@ -351,6 +367,7 @@ def render_price_trend_card(
     data: dict,
     out_path: str,
     bg_image_path: str | None = None,
+    visual_theme: dict | None = None,
 ) -> str:
     base = _build_cinematic_base(bg_image_path, card_index=1)
     hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -358,7 +375,8 @@ def render_price_trend_card(
 
     sub = data.get("subtitle", "Price action & trend into the print")
     header_txt = f"{ticker.upper()} {quarter.upper()} {fy.upper()} · Price Trend"
-    y = _draw_header(draw, header_txt, sub) + 12
+    accent = _accent_color(visual_theme)
+    y = _draw_header(draw, header_txt, sub, accent) + 12
 
     # 1. Performance tiles (supports 5 tiles [3+2 centered] or 6 tiles [3+3])
     metrics = data.get("metrics") or [
@@ -444,13 +462,13 @@ def render_price_trend_card(
     # 3. Centered Price Levels Summary Lines (wrapped safely, zero clipping)
     day_levels = data.get("day_levels") or []
     font_lvl = _load_font("regular", 30)
-    level_colors = [TEXT_WHITE, TEXT_LIGHT, TEXT_GREY, BRAND_GOLD, TEXT_GREY]
+    level_colors = [TEXT_WHITE, TEXT_LIGHT, TEXT_GREY, accent, TEXT_GREY]
 
     for idx, raw_line in enumerate(day_levels[:5]):
         line_str = str(raw_line).strip()
         if not line_str:
             continue
-        col = BRAND_GOLD if ("52-wk" in line_str.lower() or "52-week" in line_str.lower() or "high" in line_str.lower()) else level_colors[idx % len(level_colors)]
+        col = accent if ("52-wk" in line_str.lower() or "52-week" in line_str.lower() or "high" in line_str.lower()) else level_colors[idx % len(level_colors)]
         wrapped = _wrap_text(draw, line_str, font_lvl, W - 2 * MARGIN_X - 20, max_lines=2)
         for wl in wrapped:
             if y + 40 > MAX_CONTENT_Y - 230:
@@ -465,7 +483,7 @@ def render_price_trend_card(
     rx_title = str(rx_box.get("title") or f"{ticker.upper()} Post-Earnings Reaction")
     rx_sub = str(rx_box.get("subtitle") or "")
     is_pos_rx = bool(rx_box.get("positive", True))
-    rx_col = GREEN_POSITIVE if is_pos_rx else BRAND_GOLD
+    rx_col = GREEN_POSITIVE if is_pos_rx else accent
 
     font_rx_t = _load_font("bold", 36)
     font_rx_s = _load_font("regular", 28)
@@ -516,6 +534,7 @@ def render_scorecard_card(
     data: dict,
     out_path: str,
     bg_image_path: str | None = None,
+    visual_theme: dict | None = None,
 ) -> str:
     base = _build_cinematic_base(bg_image_path, card_index=2)
     hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -523,7 +542,8 @@ def render_scorecard_card(
 
     sub = data.get("subtitle", "Actual vs analyst expectations")
     header_txt = f"{ticker.upper()} {quarter.upper()} {fy.upper()} · Headline Numbers"
-    y = _draw_header(draw, header_txt, sub) + 6
+    accent = _accent_color(visual_theme)
+    y = _draw_header(draw, header_txt, sub, accent) + 6
 
     # 1. Build 2 or 3 headline cards (Revenue, EPS, optional standout segment)
     headline_items = list(data.get("headline_metrics") or [])
@@ -636,7 +656,7 @@ def render_scorecard_card(
             break
 
         # Gold bullet dot aligned with first line
-        draw.ellipse([bullet_x, y + 9, bullet_x + 20, y + 29], fill=AMBER_BULLET)
+        draw.ellipse([bullet_x, y + 9, bullet_x + 20, y + 29], fill=accent)
         for tl in t_lines:
             draw.text((text_x, y), tl, font=f_b_title, fill=TEXT_WHITE)
             y += _text_h(draw, tl, f_b_title) + 6
@@ -711,6 +731,7 @@ def render_takeaway_card(
     data: dict,
     out_path: str,
     bg_image_path: str | None = None,
+    visual_theme: dict | None = None,
 ) -> str:
     base = _build_cinematic_base(bg_image_path, card_index=3)
     hud = Image.new("RGBA", (W, H), (0, 0, 0, 0))
@@ -718,7 +739,8 @@ def render_takeaway_card(
 
     sub = data.get("subtitle") or data.get("verdict_banner") or "The Verdict & Call Takeaways"
     header_txt = f"{ticker.upper()} {quarter.upper()} {fy.upper()} · Call Takeaways"
-    y = _draw_header(draw, header_txt, sub) + 12
+    accent = _accent_color(visual_theme)
+    y = _draw_header(draw, header_txt, sub, accent) + 12
 
     sections, bottom_callout = _normalize_takeaway_sections(ticker, data)
 
@@ -780,7 +802,7 @@ def render_takeaway_card(
             if y + needed_h > section_limit_y:
                 break
 
-            draw.ellipse([bullet_x, y + 9, bullet_x + 20, y + 29], fill=AMBER_BULLET)
+            draw.ellipse([bullet_x, y + 9, bullet_x + 20, y + 29], fill=accent)
             for tl in t_lines:
                 draw.text((text_x, y), tl, font=f_b_title, fill=TEXT_WHITE)
                 y += _text_h(draw, tl, f_b_title) + 6
@@ -811,7 +833,7 @@ def render_takeaway_card(
         cy = box_y + pad_y
         for l in bot_t_lines:
             lw = _text_w(draw, l, f_bot_t)
-            draw.text(((W - lw) // 2, cy), l, font=f_bot_t, fill=BRAND_GOLD)
+            draw.text(((W - lw) // 2, cy), l, font=f_bot_t, fill=accent)
             cy += _text_h(draw, l, f_bot_t) + 8
         if bot_t_lines and bot_s_lines:
             cy += 8
@@ -949,19 +971,21 @@ def _ensure_card_backgrounds(research_data: dict, output_dir: str, force: bool =
 
     default_prompts = {
         1: (
-            f"9:16 vertical moody dusk editorial architectural photograph of {company} corporate campus or "
-            f"financial district in light rain, warm amber streetlights, upper two-thirds clean dark sky for text overlay, "
-            f"35mm documentary photography, no text, no words, no numbers"
+            f"9:16 cinematic editorial photograph inspired by {company}'s business and this quarter's story. "
+            f"Create a specific, evocative real-world scene with layered foreground and background, atmospheric light, "
+            f"and visual detail across the frame. Use a restrained palette inspired by the company. "
+            f"Keep the center calm enough for text. No readable text, numbers, charts or logos."
         ),
         2: (
-            f"9:16 vertical dark editorial photograph inside {company} core operations data center server aisle "
-            f"with warm amber and cool steel depth lighting, dark unlit ceiling across top half for typography, "
-            f"shallow depth of field, no text, no words, no numbers"
+            f"9:16 cinematic editorial photograph of the people, materials and processes behind {company}'s "
+            f"revenue engine. Show a distinctive viewpoint, layered depth and atmospheric practical light "
+            f"across the frame, with colors inspired by the company. Keep the center calm enough for text. "
+            f"No readable text, numbers, charts or logos."
         ),
         3: (
-            f"9:16 vertical dark studio photograph of {company} flagship hardware or architectural glass monoliths "
-            f"on dark obsidian surface, subtle warm amber rim light in lower third, clean black upper two-thirds, "
-            f"editorial product photography, no text, no words, no numbers"
+            f"9:16 cinematic editorial photograph inspired by {company}'s products or operations. Use a close "
+            f"perspective, tactile materials, atmospheric depth and company-inspired colors throughout the frame. "
+            f"Keep the center calm enough for text. No readable text, numbers, charts or logos."
         ),
     }
 
@@ -977,22 +1001,43 @@ def _ensure_card_backgrounds(research_data: dict, output_dir: str, force: bool =
         3: ["glass skyscraper night", "semiconductor microchip wafer", "San Francisco skyline night"],
     }
 
-    from agents.gemini_client import generate_image
+    from agents.generation import generate_image, resolve
+    import hashlib
+    import json
 
     paths: list[str | None] = []
     ai_quota_exhausted = False
 
     for idx in (1, 2, 3):
         bg_path = os.path.join(output_dir, f"bg_{idx}.png")
-        if os.path.isfile(bg_path) and os.path.getsize(bg_path) > 0 and not force:
+        prompt = vtheme.get(f"card{idx}_bg_prompt") or default_prompts[idx]
+        palette = vtheme.get("palette") or {}
+        brand_accent = palette.get("accent", "") if isinstance(palette, dict) else ""
+        if isinstance(brand_accent, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", brand_accent):
+            prompt += f"\nUse the company-inspired accent color {brand_accent} subtly in the lighting or materials. Do not add logos or text."
+        provider, connection, model = resolve("image")
+        model = model or (config.OPENAI_IMAGE_MODEL if provider == "openai" else "provider-default")
+        fingerprint = hashlib.sha256(json.dumps([provider, connection, model, prompt], ensure_ascii=False).encode("utf-8")).hexdigest()
+        metadata_path = bg_path + ".json"
+        try:
+            with open(metadata_path, encoding="utf-8") as metadata_file:
+                cached = json.load(metadata_file).get("fingerprint") == fingerprint
+        except (OSError, ValueError):
+            cached = False
+        if os.path.isfile(bg_path) and os.path.getsize(bg_path) > 0 and cached and not force:
             paths.append(bg_path)
             continue
 
-        prompt = vtheme.get(f"card{idx}_bg_prompt") or default_prompts[idx]
         ok = False
         if not ai_quota_exhausted:
             print(f"   → Generating tailored background {idx}/3 for {ticker}…")
             ok = generate_image(prompt, bg_path, aspect_ratio="9:16", target_size=(W, H))
+            if ok:
+                with open(metadata_path, "w", encoding="utf-8") as metadata_file:
+                    backend = ok if isinstance(ok, str) else connection
+                    json.dump({"fingerprint": fingerprint, "provider": provider, "connection": connection,
+                               "requested_model": model, "effective_model": None if backend == "codex_cli" else model,
+                               "image_backend": backend}, metadata_file)
             if not ok:
                 ai_quota_exhausted = True
 
@@ -1035,9 +1080,10 @@ def generate_section_cards(research_data: dict, output_dir: str, force: bool = F
 
     bg_1_path, bg_2_path, bg_3_path = _ensure_card_backgrounds(research_data, output_dir, force=force)
 
-    render_price_trend_card(ticker, quarter, fy, p1_data, path_1, bg_image_path=bg_1_path)
-    render_scorecard_card(ticker, quarter, fy, p2_data, path_2, bg_image_path=bg_2_path)
-    render_takeaway_card(ticker, quarter, fy, p3_data, path_3, bg_image_path=bg_3_path)
+    visual_theme = research_data.get("visual_theme") or {}
+    render_price_trend_card(ticker, quarter, fy, p1_data, path_1, bg_image_path=bg_1_path, visual_theme=visual_theme)
+    render_scorecard_card(ticker, quarter, fy, p2_data, path_2, bg_image_path=bg_2_path, visual_theme=visual_theme)
+    render_takeaway_card(ticker, quarter, fy, p3_data, path_3, bg_image_path=bg_3_path, visual_theme=visual_theme)
 
     print(f"   [OK] Rendered Beat or Miss cards: 1.png, 2.png, 3.png in {output_dir}")
     return {1: path_1, 2: path_2, 3: path_3}

@@ -380,7 +380,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
                 <span style="font-size:16px">📱</span>
                 <span>
                   <div style="font-weight:700;font-size:12px">YouTube Shorts</div>
-                  <div style="font-size:10px;color:var(--muted)">9:16 · ~60 sec · 1080×1920</div>
+                  <div style="font-size:10px;color:var(--muted)">9:16 · 60–90 sec · 1080×1920</div>
                 </span>
               </button>
             </div>
@@ -546,7 +546,7 @@ input[type=range]{width:100%;accent-color:var(--primary)}
               <div class="field-label">Pexels API Key</div>
               <input type="text" id="s-pexels" placeholder="Your Pexels API key">
             </div>
-            <div class="help-text">Keys are saved to config.py. Get Gemini free at <strong>aistudio.google.com</strong>, Pexels at <strong>pexels.com/api</strong>.</div>
+            <div class="help-text">Keys are saved to the local .env file. Get Gemini at <strong>aistudio.google.com</strong> and Pexels at <strong>pexels.com/api</strong>.</div>
           </div>
         </div>
 
@@ -615,6 +615,16 @@ input[type=range]{width:100%;accent-color:var(--primary)}
         <div class="settings-section">
           <div class="settings-header" onclick="toggleSection(this)">🤖 AI Model <span class="caret">▾</span></div>
           <div class="settings-body">
+            <div id="ai-provider-settings">
+              <div class="settings-field"><div class="field-label">Default provider</div><select id="ai-llm_provider"><option value="openai">OpenAI</option><option value="google">Google</option></select></div>
+              <div class="settings-field"><div class="field-label">Connection</div><select id="ai-llm_connection"><option value="codex_cli">Codex CLI</option><option value="agy">Antigravity</option><option value="gemini_api">Gemini API</option></select></div>
+              <div class="settings-field"><div class="field-label">Default text model</div><input id="ai-llm_model" placeholder="Empty uses provider default"></div>
+              <div class="settings-field"><div class="field-label">Google connection for overrides</div><select id="ai-google_connection"><option value="agy">Antigravity</option><option value="gemini_api">Gemini API</option></select></div>
+              <div class="settings-field"><div class="field-label">Research provider</div><select id="ai-research_provider"><option value="inherit">Inherit</option><option value="openai">OpenAI</option><option value="google">Google</option></select><input id="ai-research_model" placeholder="Research model, empty inherits"></div>
+              <div class="settings-field"><div class="field-label">Script provider</div><select id="ai-script_provider"><option value="inherit">Inherit</option><option value="openai">OpenAI</option><option value="google">Google</option></select><input id="ai-script_model" placeholder="Script model, empty inherits"></div>
+              <div class="settings-field"><div class="field-label">Image provider</div><select id="ai-image_provider"><option value="inherit">Inherit</option><option value="openai">OpenAI</option><option value="google">Google</option></select><input id="ai-image_model" placeholder="Image model, empty uses provider default"></div>
+              <div class="settings-field"><div class="field-label">OpenAI image model</div><input id="ai-openai_image_model" placeholder="gpt-image-2.6-sunburst"><div class="help-text">OpenAI image generation uses API credits or billing.</div></div>
+            </div>
             <div class="settings-field">
               <div class="field-label">Starting Model</div>
               <select id="s-model">
@@ -1187,6 +1197,7 @@ function loadSettings() {
     document.getElementById('s-voice-pitch-range').value     = pitchNum;
     document.getElementById('s-voice-pitch-val').textContent = pitch;
     document.getElementById('s-model').value        = d.gemini_model|| 'gemini-2.0-flash';
+    Object.entries(d.ai_settings || {}).forEach(([key, value]) => { const el = document.getElementById('ai-' + key); if (el) el.value = value; });
     const ov = Math.round((parseFloat(d.overlay)||0.62)*100);
     document.getElementById('s-overlay').value      = ov;
     document.getElementById('s-overlay-val').textContent = ov+'%';
@@ -1241,6 +1252,7 @@ function saveSettings() {
       voice_rate:   rate,
       voice_pitch:  pitch,
       gemini_model: document.getElementById('s-model').value,
+      ai_settings: Object.fromEntries(Array.from(document.querySelectorAll('#ai-provider-settings [id]')).map(el => [el.id.slice(3), el.value])),
       overlay:      ov,
       kb_start:     parseFloat(document.getElementById('s-kb-start').value),
       kb_end:       parseFloat(document.getElementById('s-kb-end').value),

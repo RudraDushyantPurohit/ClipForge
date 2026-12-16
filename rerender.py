@@ -22,6 +22,8 @@ from video.creator import create_video
 
 def main():
     ap = argparse.ArgumentParser(description="Re-render video with manual images or section cards")
+    ap.add_argument("--image-provider", choices=("inherit", "openai", "google"), default=None)
+    ap.add_argument("--image-model", default=None)
     ap.add_argument("--run", default="",
                     help="Run tag to re-render, e.g. 'pep-q3-2026' (looks in output/<run> and assets/<run>)")
     ap.add_argument("--images-dir", default="",
@@ -36,6 +38,10 @@ def main():
                     choices=["", "auto", "gpu", "cpu"],
                     help="Render device toggle: auto (GPU if available), gpu (NVENC/CUDA), or cpu (libx264)")
     args = ap.parse_args()
+    if args.image_provider is not None:
+        config.IMAGE_PROVIDER = args.image_provider
+    if args.image_model is not None:
+        config.IMAGE_MODEL = args.image_model
     _vc._PROGRESS_EVERY = 5  # progress print every 5s of video
 
     run_tag = args.run

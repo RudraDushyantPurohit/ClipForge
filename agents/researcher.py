@@ -18,7 +18,11 @@ if hasattr(sys.stdout, "reconfigure"):
         pass
 
 import config
-from agents.gemini_client import generate
+from agents.generation import generate as _generate
+
+
+def generate(prompt, **kwargs):
+    return _generate(prompt, stage="research", **kwargs)
 from agents.earnings_data import fetch_earnings_transcript_context
 
 # Path to the banned-topics file (sits next to this package's parent directory)
@@ -118,6 +122,8 @@ def research_topic(channel_description: str,
             ctx = fetch_earnings_transcript_context(ticker, quarter, fy)
             mkt = ctx.get("market_snapshot") or {}
             sec = ctx.get("sec_info") or {}
+            if not sec.get("release_url") or not sec.get("release_excerpt") or not ctx.get("transcript_found"):
+                raise ValueError("A matching SEC earnings release and substantive earnings call evidence are required for this period.")
             company_name = mkt.get("company_name") or sec.get("company_name") or ticker
             if ctx.get("sources"):
                 print(f"   → Grounded with {len(ctx['sources'])} source(s) (transcript_found={ctx.get('transcript_found')})")
@@ -151,13 +157,14 @@ CRITICAL INSTRUCTIONS:
    - In `scorecard.headline_metrics`, provide Revenue, EPS, plus a 3rd standout segment/KPI box ONLY when a single segment defines the quarter (e.g. "Google Cloud"). Keep `est`, `actual`, and `context` concise.
    - In `scorecard.operating_numbers`, provide 4 to 5 sharp segment/KPI bullets (`title` <= 42 chars, `subtitle` <= 62 chars).
    - In `takeaway.sections`, provide 2 company-specific narrative sections (e.g. "Why the stock fell:" + "Why it still matters:", OR "Guidance raised:" + "Call highlights:"), 3-4 bullets each (`title` <= 42 chars, `subtitle` <= 62 chars), plus `bottom_callout` (`title` <= 48 chars, `subtitle` <= 62 chars).
-5. VISUAL THEME (3 DISTINCT EDITORIAL PHOTOGRAPHY BACKGROUNDS — NO SCI-FI SLOP):
-   - Write 3 distinct, grounded 9:16 vertical editorial photography prompts in `visual_theme` tailored to {company_name} ({ticker})'s REAL-WORLD business, assets, and products:
-     * `card1_bg_prompt` (Price Trend): Moody night/dusk architectural or real-world business footprint photograph (e.g., rain-slicked factory lot, flagship retail facade, corporate glass campus, or Wall Street district at night) with natural streetlights/warm amber reflections.
-     * `card2_bg_prompt` (Headline Numbers): Grounded interior or hardware macro photograph of {company_name}'s actual revenue engine (e.g., dark hyperscale data-center server aisle, semiconductor cleanroom, optical lab, silicon wafer, or retail/payments hardware).
-     * `card3_bg_prompt` (Call Takeaways): Studio-lit close-up of a flagship product, hardware, or operational catalyst discussed on the earnings call (e.g., VR headset, autonomous lidar vehicle, custom TPU blade, aircraft hangar, or minimalist architectural monoliths in warm amber light).
-   - STRICTLY FORBIDDEN in prompts: "neural", "quantum", "hologram", "matrix", "cyberpunk", "neon", "chart tracer", "abstract waves", "glowing brain", "sci-fi".
-   - Every prompt MUST specify: dark uncluttered upper two-thirds for white/gold text overlay, main subject anchored in lower third, 35mm editorial photography, muted warm amber and cool slate tones, NO text, NO words, NO numbers, NO logos.
+5. VISUAL THEME (3 DISTINCT CINEMATIC PHOTOGRAPHY BACKGROUNDS):
+   - Give {company_name} a recognizable visual identity through its known brand colors, actual business, products and the quarter's verified story. Include an `accent` color as a six-digit hex value in `visual_theme.palette`. Use a bright color readable on a dark background.
+   - Write three distinct 9:16 cinematic editorial photography prompts tailored to the business. Choose meaningful subjects tied to this company, rather than generic buildings or hardware.
+     * `card1_bg_prompt`: Express the quarter's central tension or company identity through a specific real-world setting.
+     * `card2_bg_prompt`: Show the operational activity behind a key revenue driver, with material detail, human scale where appropriate, and depth.
+     * `card3_bg_prompt`: Show a specific product, asset, process or catalyst discussed on the earnings call, with a different viewpoint and lighting.
+   - Compose a complete scene across the frame. Use atmospheric depth, layered foreground and background, interesting light and purposeful color inspired by the company. Preserve quieter, darker areas behind the text, but do not leave the upper frame empty or put all subjects at the bottom.
+   - Describe visuals as illustrative interpretations. Do not fabricate specific locations, real people, logos, products or events as documented facts. No readable text, numbers, charts or logos in the image. Avoid generic science-fiction imagery.
 
 Respond with ONLY a valid JSON object. No markdown fences, no explanation:
 {{
@@ -289,9 +296,10 @@ Respond with ONLY a valid JSON object. No markdown fences, no explanation:
     ]
   }},
   "visual_theme": {{
-    "card1_bg_prompt": "9:16 vertical moody dusk architectural photograph of {company_name} corporate headquarters or financial district in light rain, muted warm amber streetlights and cool slate reflections, upper two-thirds dark overcast sky and clean shadow for text overlay, main subject in lower third, 35mm editorial photography, no text, no words, no numbers, no logos",
-    "card2_bg_prompt": "9:16 vertical moody editorial photograph inside {company_name} core physical operations or data center server aisle, deep unlit ceiling and upper frame in shadow for text legibility, warm amber and subtle cool steel lighting in lower half, shallow depth of field, 35mm documentary photography, no text, no words, no numbers",
-    "card3_bg_prompt": "9:16 vertical dark studio photograph of {company_name} flagship physical hardware or architectural glass monoliths on dark obsidian slate, subtle warm amber rim light shaft in lower third, upper 65 percent deep clean black shadow for text overlay, photorealistic editorial photography, no text, no words, no numbers"
+    "palette": {{"accent": "#RRGGBB"}},
+    "card1_bg_prompt": "Cinematic visual interpretation of the company's verified quarterly story, with depth and brand-inspired color throughout the frame",
+    "card2_bg_prompt": "Cinematic view of the company's actual revenue engine, with layered detail and a distinctive viewpoint",
+    "card3_bg_prompt": "Cinematic view of a catalyst discussed on the call, with a different perspective and atmosphere"
   }}
 }}"""
         else:

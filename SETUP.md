@@ -1,217 +1,122 @@
-# 🛠️ Setup Guide
-
-Complete step-by-step instructions to get YouTube AI Agent Studio running from scratch.
-
-> **Time required:** ~10 minutes
-
----
+# ClipForge setup
 
 ## Prerequisites
 
-- Python **3.10 or newer** — [python.org/downloads](https://www.python.org/downloads/)
-- `ffmpeg` installed and on your PATH (see [Step 1b](#1b-install-ffmpeg))
-- A Google account (for Gemini + YouTube)
-- A Pexels account (free image API)
+- Python 3.10 or later.
+- FFmpeg and FFprobe on `PATH`.
+- Network access for research, AI generation, and Edge TTS.
+- A signed-in Codex CLI for the default OpenAI configuration.
+- A Google account and OAuth client only if you want YouTube uploads.
 
----
+## Install
 
-## Step 1 — Clone and install
+Clone the project and create a virtual environment.
 
-### 1a. Clone the repository
-
-```bash
-git clone https://github.com/yourusername/youtube-ai-agent.git
-cd youtube-ai-agent
+```powershell
+git clone https://github.com/RudraDushyantPurohit/ClipForge.git
+cd ClipForge
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+Copy-Item .env.example .env
+ffmpeg -version
+ffprobe -version
 ```
 
-### 1b. Install ffmpeg
+On macOS or Linux, activate with `source .venv/bin/activate` and copy the example with `cp .env.example .env`.
+Install the [Codex CLI](https://developers.openai.com/codex/cli/), then sign in.
 
-ffmpeg is required by MoviePy for video rendering.
-
-| OS | Command |
-|---|---|
-| **Windows** | Download from [ffmpeg.org](https://ffmpeg.org/download.html) → extract → add `bin/` folder to PATH |
-| **Mac** | `brew install ffmpeg` |
-| **Ubuntu/Debian** | `sudo apt install ffmpeg` |
-
-Verify: `ffmpeg -version` should print version info.
-
-### 1c. Install Python dependencies
-
-```bash
-pip install -r requirements.txt
+```powershell
+codex login
+codex login status
 ```
 
-> ⚠️ **Do not upgrade** `moviepy` or `numpy` — they are pinned intentionally. See [FAQ in README](README.md#-faq).
+An eligible ChatGPT account can provide Codex access. Available models and usage limits depend on the account.
+Do not upgrade MoviePy or NumPy beyond the versions specified in `requirements.txt` without testing the renderer.
 
----
+## Configure AI providers
 
-## Step 2 — Get your API keys
+Edit the local `.env` file. Comments in `.env.example` describe the supported values.
+The default `LLM_PROVIDER=openai` and `LLM_CONNECTION=codex_cli` use Codex for text.
+Leave `LLM_MODEL` empty to use the Codex default, or set an available Codex model ID.
 
-### 2a. Google Gemini API Key (required — free)
+For OpenAI Image API backgrounds, set `OPENAI_API_KEY` in `.env`.
+The default image model is `gpt-image-2.6-sunburst`.
+The API uses separate credits or billing. A ChatGPT login does not automatically supply an API key.
+If the key is missing or returns HTTP 401 or 403, the adapter tries the Codex CLI image tool.
+The image model used by Codex may differ from the configured API model.
 
-1. Go to [aistudio.google.com/apikey](https://aistudio.google.com/apikey)
-2. Sign in with your Google account
-3. Click **Create API Key**
-4. Copy the key
+For Google, set `LLM_PROVIDER=google` and select `LLM_CONNECTION=agy` or `LLM_CONNECTION=gemini_api`.
+The Antigravity CLI needs a signed-in account. The Gemini API connection needs `GEMINI_API_KEY`.
+Set `GOOGLE_CONNECTION` to choose the connection for Google stage overrides.
 
-### 2b. Pexels API Key (required — free)
+Use `RESEARCH_PROVIDER`, `SCRIPT_PROVIDER`, and `IMAGE_PROVIDER` to override individual stages.
+Each accepts `inherit`, `openai`, or `google`.
+Use the corresponding `RESEARCH_MODEL`, `SCRIPT_MODEL`, or `IMAGE_MODEL` for a model override.
+CLI options take precedence for one run. The GUI saves provider settings in `.env`.
 
-1. Go to [pexels.com/api](https://www.pexels.com/api/)
-2. Create a free account and click **Your API Key**
-3. Copy the key
+## Generate a Short
 
----
-
-## Step 3 — Configure your keys
-
-### Option A — Environment variables (recommended)
-
-```bash
-# Mac / Linux
-export GEMINI_API_KEY="your_key_here"
-export PEXELS_API_KEY="your_key_here"
-
-# Windows (Command Prompt)
-set GEMINI_API_KEY=your_key_here
-set PEXELS_API_KEY=your_key_here
-
-# Windows (PowerShell)
-$env:GEMINI_API_KEY="your_key_here"
-$env:PEXELS_API_KEY="your_key_here"
+```powershell
+python pipeline.py --shorts --topic "ORCL Q2 FY2027" --no-review --device auto
 ```
 
-To make these permanent, add them to your shell profile (`~/.bashrc`, `~/.zshrc`) or use a `.env` file:
+Use a ticker, quarter, and fiscal year with a released earnings report.
+The earnings workflow requires a matching SEC release and call evidence.
+Review the generated sources and figures before publication.
+The default Shorts duration is 60 to 90 seconds.
 
-```bash
-cp .env.example .env
-# Now edit .env and fill in your keys
+The run writes output to `output/orcl-q2-fy2027/` and images to `assets/orcl-q2-fy2027/`.
+`--no-review` stops after rendering. Remove it to open the review dashboard and enable an optional upload.
+Run `python gui.py` for the graphical interface at `http://localhost:7842`.
+
+## Reuse generated work
+
+```powershell
+# Resume from saved artifacts.
+python pipeline.py --shorts --topic "ORCL Q2 FY2027" --resume --no-review
+
+# Use saved research, narration, captions, and numbered section images.
+python rerender.py --run orcl-q2-fy2027 --images-dir assets/orcl-q2-fy2027 --device auto
+
+# Generate new backgrounds and cards before rendering.
+python rerender.py --run orcl-q2-fy2027 --regen-cards --device auto
 ```
 
-### Option B — Edit config.py directly
+Rerender can replace the video in the selected run directory.
+`--images-dir` maps images by section ID or position.
+See `python pipeline.py --help` and `python rerender.py --help` for model, stage, and device options.
 
-Open `config.py` and replace the placeholder values:
+## Optional services
 
-```python
-GEMINI_API_KEY = "AIza..."     # your Gemini key
-PEXELS_API_KEY = "abc123..."   # your Pexels key
-```
-
----
-
-## Step 4 — Set up YouTube upload (optional)
-
-Skip this step if you just want to generate videos locally without uploading.
-
-### 4a. Create a Google Cloud project
-
-1. Go to [console.cloud.google.com](https://console.cloud.google.com)
-2. Click **Select a project → New Project**
-3. Name it (e.g. "YouTube AI Agent") and click **Create**
-
-### 4b. Enable the YouTube Data API
-
-1. In your new project, go to **APIs & Services → Library**
-2. Search for **YouTube Data API v3**
-3. Click **Enable**
-
-### 4c. Create OAuth credentials
-
-1. Go to **APIs & Services → Credentials**
-2. Click **Create Credentials → OAuth client ID**
-3. If prompted, configure the consent screen first:
-   - User Type: **External**
-   - Fill in app name, support email, and developer email
-   - Scopes: click **Add or remove scopes** → search "youtube" → select `youtube.upload`
-   - Test users: add your own Gmail address
-4. Back in Credentials → **Create Credentials → OAuth client ID**
-   - Application type: **Desktop app**
-   - Name: anything (e.g. "YT Agent Desktop")
-5. Click **Download JSON**
-6. Rename the downloaded file to `client_secret.json`
-7. Place it in the root of the project (replacing the placeholder)
-
-### 4d. First-time authentication
-
-On your first run, a browser window will open asking you to sign in with Google and grant permission. This only happens once — the token is saved locally as `youtube_token.pickle`.
-
-> If you see a "Google hasn't verified this app" warning, click **Advanced → Go to (app name) (unsafe)**. This is expected for personal OAuth apps in testing mode.
-
----
-
-## Step 5 — Customise your channel
-
-Open `config.py` and edit:
-
-```python
-CHANNEL_DESCRIPTION = """
-Describe your channel clearly here.
-The more specific, the better the AI's topic and script quality.
-Example: "Educational science channel for curious adults, style of Veritasium."
-"""
-CHANNEL_NAME = "Your Channel Name"
-```
-
----
-
-## Step 6 — Launch
-
-### GUI mode (recommended)
-
-```bash
-python gui.py
-```
-
-Opens at **http://localhost:7842** — configure everything visually and click Generate.
-
-### CLI mode
-
-```bash
-python pipeline.py
-```
-
-Runs the full pipeline in the terminal. The review dashboard opens automatically in your browser when the video is ready.
-
----
-
-## Step 7 — Add background music (optional)
-
-Drop any `.mp3` or `.wav` files into the `music library/` folder.  
-The pipeline will automatically shuffle and loop them to match the video duration.
-
-The repo includes a few dark cinematic tracks to get you started. Replace or add to them freely.
-
----
+Pexels provides stock images for non-card workflows when `PEXELS_API_KEY` is configured.
+To upload, enable the YouTube Data API in Google Cloud and create desktop OAuth credentials.
+Save the downloaded file locally as `client_secret.json`.
+The first authorization creates `youtube_token.pickle`.
+Both files and `.env` are ignored by Git. Keep them private.
 
 ## Troubleshooting
 
-| Problem | Fix |
+| Problem | Check |
 |---|---|
-| `No module named 'moviepy'` | Run `pip install -r requirements.txt` again |
-| `ffmpeg not found` | Install ffmpeg and ensure it's on your PATH |
-| `RESOURCE_EXHAUSTED` / 429 | Gemini quota hit — wait until midnight Pacific or switch starting model |
-| `youtube_token.pickle` auth error | Delete the file and re-run to re-authenticate |
-| Tiny/ugly video text | Install DejaVu fonts: `sudo apt install fonts-dejavu` (Linux) |
-| Flask port already in use | Change `REVIEW_PORT` in `config.py` |
-| `client_secret.json` error | Ensure you replaced the placeholder with your real Google credentials |
-| Captions out of sync | Switch to a different `VOICE_ID` in `config.py` (see voice list in file) |
+| Codex executable is missing | Install the Codex CLI and confirm `codex --version` works. |
+| Codex sign-in or access fails | Run `codex login status` and check account access. |
+| OpenAI image API returns 401 or 403 | Check the API key and access. ClipForge attempts Codex image generation. |
+| Image API returns another error | Check the configured model, quota, network, and API account. |
+| Earnings sources are missing | Confirm the fiscal period and verify release and call sources are available. |
+| Narration is outside the duration range | Review the script and regenerate narration. The pipeline stops if its correction also fails. |
+| FFmpeg or FFprobe is missing | Install both executables and add them to `PATH`. |
+| A GPU render fails | Retry with `--device cpu`. |
+| The review port is occupied | Change `REVIEW_PORT` in `config.py`. |
 
----
+## Verify the installation
 
-## Optional: Run as a background service
-
-To keep the studio running continuously (e.g. on a home server):
-
-```bash
-# Using nohup (Linux/Mac)
-nohup python gui.py > studio.log 2>&1 &
-
-# Using screen
-screen -S yt-studio
-python gui.py
-# Detach: Ctrl+A then D
+```powershell
+python -m unittest discover -s tests -v
+python -m compileall -q agents video pipeline.py gui.py rerender.py
+python pipeline.py --help
+python rerender.py --help
+git diff --check
 ```
 
----
-
-If you get stuck, [open an issue](https://github.com/yourusername/youtube-ai-agent/issues) with your error message and OS.
+Automated tests mock provider calls. A live generation test requires working provider access.
