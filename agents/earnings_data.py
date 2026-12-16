@@ -380,17 +380,15 @@ def _fetch_sec_earnings_release(ticker: str, quarter: str, fy: str) -> dict:
                     if not er.ok:
                         continue
                     cleaned = _clean_html_to_text(er.text)
-                    head_low = cleaned[:1800].lower()
-                    if q_words and not any(w in head_low for w in q_words):
-                        # Still keep as fallback if we haven't found an exact quarter match yet
-                        if not target_exhibit_text:
-                            target_exhibit_url = ex_url
-                            target_exhibit_text = cleaned
+                    head_low = cleaned[:3500].lower()
+                    year_match = (not year_digits or year_digits in head_low or
+                                  re.search(r'\bf(?:iscal\s+year|y)\s*' + re.escape(year_digits[-2:]) + r'\b', head_low))
+                    if (q_words and not any(w in head_low for w in q_words)) or not year_match:
                         continue
                     target_exhibit_url = ex_url
                     target_exhibit_text = cleaned
                     break
-                if target_exhibit_text and q_words and any(w in target_exhibit_text[:1800].lower() for w in q_words):
+                if target_exhibit_text:
                     break
             except Exception:
                 continue
@@ -453,12 +451,8 @@ def fetch_earnings_transcript_context(ticker: str, quarter: str, fy: str) -> dic
         if item.get("snippet"):
             line += f": {item['snippet']}"
         news_lines.append(line)
-        if "transcript" in item.get("title", "").lower() or "earnings_call" in item.get("url", "").lower():
-            transcript_found = True
     for item in gnews_hits[:6]:
         news_lines.append(f"- {item['title']}")
-        if "transcript" in item.get("title", "").lower() or "earnings call" in item.get("title", "").lower():
-            transcript_found = True
     if news_lines:
         excerpts.append("NEWS & TRANSCRIPT SEARCH LEADS:\n" + "\n".join(news_lines))
 
@@ -485,7 +479,7 @@ def fetch_earnings_transcript_context(ticker: str, quarter: str, fy: str) -> dic
                     "earnings call transcript", "earnings call", "q&a session",
                 )
             )
-            if is_transcript:
+            if is_transcript and q and (q.lower() in cleaned.lower() or q.lower() in item.get("title", "").lower()) and y_clean in (cleaned + item.get("title", "")):
                 transcript_found = True
 
             sources.append(url)

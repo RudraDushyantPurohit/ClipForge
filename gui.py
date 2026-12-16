@@ -328,6 +328,18 @@ def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "norm
         if "narration" in steps:
             _stage("narration", "running")
             audio_path = generate_narration(script, config.OUTPUT_DIR)
+            if video_type == "shorts":
+                from video.narrator import _get_audio_duration_ms
+                duration = _get_audio_duration_ms(audio_path) / 1000
+                if not config.SHORTS_MIN_SECONDS <= duration <= config.SHORTS_MAX_SECONDS and "script" in steps:
+                    script = write_script(research, video_type="shorts", duration_feedback=f"Previous narration lasted {duration:.1f} seconds. Rewrite it to fit {config.SHORTS_MIN_SECONDS}-{config.SHORTS_MAX_SECONDS} seconds.")
+                    _state["script"] = script
+                    with open(f"{config.OUTPUT_DIR}/script.json", "w", encoding="utf-8") as f:
+                        json.dump(script, f, indent=2)
+                    audio_path = generate_narration(script, config.OUTPUT_DIR)
+                    duration = _get_audio_duration_ms(audio_path) / 1000
+                if not config.SHORTS_MIN_SECONDS <= duration <= config.SHORTS_MAX_SECONDS:
+                    raise ValueError(f"Short narration is {duration:.1f}s; required range is {config.SHORTS_MIN_SECONDS}–{config.SHORTS_MAX_SECONDS}s.")
             _state["audio_path"] = audio_path
             _stage("narration", "done")
         else:
@@ -546,7 +558,7 @@ def regen_description():
     if not _state.get("script") or not _state.get("research"):
         return jsonify({"ok": False, "error": "No script loaded"})
     try:
-        from agents.gemini_client import generate
+        from agents.generation import generate
         script   = _state["script"]
         research = _state["research"]
         prompt = f"""Write a compelling YouTube video description for this video.
@@ -694,6 +706,10 @@ def upload():
 @app.route("/api/settings")
 def get_settings():
     return jsonify({
+        "ai_settings": {name.lower(): getattr(config, name) for name in (
+            "LLM_PROVIDER", "LLM_CONNECTION", "LLM_MODEL", "GOOGLE_CONNECTION",
+            "RESEARCH_PROVIDER", "RESEARCH_MODEL", "SCRIPT_PROVIDER", "SCRIPT_MODEL",
+            "IMAGE_PROVIDER", "IMAGE_MODEL", "OPENAI_IMAGE_MODEL")},
         "llm_backend":     getattr(config, "LLM_BACKEND", "agy"),
         "agy_model":       getattr(config, "AGY_MODEL", "gemini-3.8-flash-high"),
         "gemini_key":      config.GEMINI_API_KEY,
@@ -721,6 +737,43 @@ def get_settings():
 @app.route("/api/save-settings", methods=["POST"])
 def save_settings():
     body = request.get_json(force=True) or {}
+    ai_fields = ("LLM_PROVIDER", "LLM_CONNECTION", "LLM_MODEL", "GOOGLE_CONNECTION",
+                 "RESEARCH_PROVIDER", "RESEARCH_MODEL", "SCRIPT_PROVIDER", "SCRIPT_MODEL",
+                 "IMAGE_PROVIDER", "IMAGE_MODEL", "OPENAI_IMAGE_MODEL")
+    ai_values = body.get("ai_settings", {})
+    choices = {"LLM_PROVIDER": ("openai", "google"), "LLM_CONNECTION": ("codex_cli", "agy", "gemini_api"),
+               "GOOGLE_CONNECTION": ("agy", "gemini_api"),
+               **{name: ("inherit", "openai", "google") for name in ("RESEARCH_PROVIDER", "SCRIPT_PROVIDER", "IMAGE_PROVIDER")}}
+    for name, allowed in choices.items():
+        if name.lower() in ai_values and ai_values[name.lower()] not in allowed:
+            return jsonify({"ok": False, "error": f"{name} must be one of {', '.join(allowed)}"}), 400
+    provider = ai_values.get("llm_provider", config.LLM_PROVIDER)
+    connection = ai_values.get("llm_connection", config.LLM_CONNECTION)
+    if connection not in ({"codex_cli"} if provider == "openai" else {"agy", "gemini_api"}):
+        return jsonify({"ok": False, "error": "Connection is incompatible with provider"}), 400
+    if ai_values:
+        from dotenv import set_key
+        env_path = os.path.join(ROOT, ".env")
+        if not os.path.exists(env_path):
+            open(env_path, "a").close()
+        for name in ai_fields:
+            if name.lower() in ai_values:
+                value = str(ai_values[name.lower()]).strip()
+                set_key(env_path, name, value)
+                setattr(config, name, value)
+    # Save credentials in the ignored environment file, not tracked source.
+    secret_fields = {"gemini_key": "GEMINI_API_KEY", "pexels_key": "PEXELS_API_KEY"}
+    if any(key in body for key in secret_fields):
+        from dotenv import set_key
+        env_path = os.path.join(ROOT, ".env")
+        if not os.path.exists(env_path):
+            open(env_path, "a").close()
+        for key, name in secret_fields.items():
+            if key in body:
+                set_key(env_path, name, str(body[key] or ""))
+        if "gemini_key" in body:
+            from agents import gemini_client
+            gemini_client._client = None
     # Update live config object
     m = {
         "llm_backend":   "LLM_BACKEND",
@@ -760,8 +813,6 @@ def save_settings():
         with open(cfg_path) as f: src = f.read()
 
         patches = {
-            "GEMINI_API_KEY":    body.get("gemini_key"),
-            "PEXELS_API_KEY":    body.get("pexels_key"),
             "MUSIC_ENABLED":     body.get("music_enabled"),
             "MUSIC_VOLUME":      body.get("music_volume"),
             "CHANNEL_NAME":      body.get("channel_name"),

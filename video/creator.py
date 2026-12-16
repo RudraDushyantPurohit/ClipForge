@@ -914,7 +914,7 @@ _PROGRESS_EVERY = 0  # seconds of video between progress prints; 0 = silent
 
 
 def _build_shorts_clip(section_shots: list, sections: list, total_duration: float,
-                       captions: list, use_cuda: bool = False) -> VideoClip:
+                       captions: list, use_cuda: bool = False, branded_cards: bool = False) -> VideoClip:
     """
     Section-aware Shorts builder with pre-baked dim/vignette, cached overlays,
     and full-GPU CUDA composition when PyTorch CUDA is available.
@@ -934,12 +934,12 @@ def _build_shorts_clip(section_shots: list, sections: list, total_duration: floa
     pil_sections = []
     cuda_sections = []
     for shots in section_shots:
-        p_shots = [_apply_vignette(_apply_overlay(img, opacity=DIM)) for img in shots]
+        p_shots = [img if branded_cards else _apply_vignette(_apply_overlay(img, opacity=DIM)) for img in shots]
         prepped_sections.append(p_shots)
         pil_sections.append([Image.fromarray(img) for img in p_shots] if (not use_cuda and p_shots) else [None] * len(p_shots))
         cuda_sections.append([_to_cuda_tensor(img) for img in p_shots] if (use_cuda and p_shots) else [None] * len(p_shots))
 
-    brand_patch = _get_brand_strip_patch()
+    brand_patch = None if branded_cards else _get_brand_strip_patch()
     cap_index = None
     if captions:
         sorted_caps = sorted(captions, key=lambda c: c["start"])
@@ -990,7 +990,8 @@ def _build_shorts_clip(section_shots: list, sections: list, total_duration: floa
                     frame_t.mul_(a).add_(pf_t, alpha=1.0 - a)
             if cap_patch is not None:
                 _blend_rgba_patch_cuda(frame_t, cap_patch)
-            _blend_rgba_patch_cuda(frame_t, brand_patch)
+            if brand_patch is not None:
+                _blend_rgba_patch_cuda(frame_t, brand_patch)
             return frame_t[0].clamp_(0, 255).byte().permute(1, 2, 0).contiguous().cpu().numpy()
 
         if shots:
@@ -1013,7 +1014,8 @@ def _build_shorts_clip(section_shots: list, sections: list, total_duration: floa
         # ── Cached captions + cached top brand strip ───────────
         if cap_patch is not None:
             _blend_rgba_patch(frame_np, cap_patch)
-        _blend_rgba_patch(frame_np, brand_patch)
+        if brand_patch is not None:
+            _blend_rgba_patch(frame_np, brand_patch)
         return frame_np
 
     make_frame._last_tick = -1
@@ -1102,7 +1104,15 @@ def create_video(script: dict, audio_path: str, output_dir: str,
         total_dur  = audio.duration
         print(f"   → Audio duration: {total_dur:.1f}s")
 
-        final = _build_shorts_clip(section_shots, script["sections"], total_dur, captions, use_cuda=use_cuda)
+        card_paths = []
+        for section in script["sections"]:
+            paths = (image_map or {}).get(section["id"], [])
+            card_paths.append([paths] if isinstance(paths, str) else paths)
+        branded_cards = (len(card_paths) == 3 and all(
+            len(paths) == 1 and os.path.basename(paths[0]) == f"{index}.png"
+            and os.path.isfile(os.path.join(os.path.dirname(paths[0]), f"bg_{index}.png.json"))
+            for index, paths in enumerate(card_paths, start=1)))
+        final = _build_shorts_clip(section_shots, script["sections"], total_dur, captions, use_cuda=use_cuda, branded_cards=branded_cards)
         final = final.set_audio(audio)
 
         output_path = os.path.join(output_dir, "final_short.mp4")

@@ -37,6 +37,8 @@ def banner(text: str):
 def _parse_args():
     import argparse
     ap = argparse.ArgumentParser(description="Beat or Miss video pipeline")
+    for option in ("provider", "connection", "model", "research-provider", "research-model", "script-provider", "script-model", "image-provider", "image-model"):
+        ap.add_argument("--" + option, default=None, help="Override " + option + " for this run")
     ap.add_argument("--topic", default="",
                     help="Topic or earnings query, e.g. 'PEP Q3 2026' or 'NVDA Q3 FY2026'")
     ap.add_argument("--ticker", default="",
@@ -105,6 +107,12 @@ def _load_manual_images(script: dict, images_dir: str) -> dict:
 
 def run():
     args = _parse_args()
+    if args.provider and args.connection is None and args.provider != config.LLM_PROVIDER:
+        config.LLM_CONNECTION = "codex_cli" if args.provider == "openai" else config.GOOGLE_CONNECTION
+    for name in ("provider", "connection", "model", "research_provider", "research_model", "script_provider", "script_model", "image_provider", "image_model"):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(config, {"provider": "LLM_PROVIDER", "connection": "LLM_CONNECTION", "model": "LLM_MODEL"}.get(name, name.upper()), value)
     
     # ── Resolve segregation directories ───────────────────────
     topic_text = args.topic or (f"{args.ticker} {args.quarter} {args.fy}" if args.ticker else "")
@@ -121,7 +129,14 @@ def run():
     Path(run_output_dir).mkdir(parents=True, exist_ok=True)
     Path(run_assets_dir).mkdir(parents=True, exist_ok=True)
 
-    backend_label = getattr(config, "LLM_BACKEND", "agy").upper()
+    from agents.generation import resolve
+    generation_metadata = {}
+    for stage in ("research", "script", "image"):
+        provider, connection, model = resolve(stage)
+        generation_metadata[stage] = {"provider": provider, "connection": connection,
+                                      "model": model or (config.OPENAI_IMAGE_MODEL if stage == "image" and provider == "openai" else "provider default")}
+
+    backend_label = config.LLM_PROVIDER.upper()
     step_order = {
         "research": 1, "1": 1,
         "script": 2, "2": 2,
@@ -191,12 +206,12 @@ def run():
         needed_cards = [os.path.join(run_assets_dir, f"{i}.png") for i in (1, 2, 3)]
         all_exist = all(os.path.isfile(p) for p in needed_cards)
 
-        if not all_exist or args.regen_cards:
-            print(f"   → Generating verified section cards in {run_assets_dir}…")
+        if all_exist and (args.resume or args.skip_ai or from_step_num > 3) and not args.regen_cards:
+            print(f"   → Reusing existing section cards from {run_assets_dir}")
+        else:
+            print(f"   → Preparing section cards in {run_assets_dir}…")
             from video.cards import generate_section_cards
             generate_section_cards(research, run_assets_dir, force=args.regen_cards)
-        else:
-            print(f"   → Reusing existing section cards from {run_assets_dir}")
 
         image_map = _load_manual_images(script, run_assets_dir)
     elif args.images_dir:
@@ -222,7 +237,32 @@ def run():
         print(f"   → [RESUME] Reusing existing voiceover: {audio_path}")
     else:
         audio_path = generate_narration(script, run_output_dir)
+    if args.shorts:
+        from video.narrator import _get_audio_duration_ms
+        duration = _get_audio_duration_ms(audio_path) / 1000
+        if not config.SHORTS_MIN_SECONDS <= duration <= config.SHORTS_MAX_SECONDS and not (args.skip_ai or args.resume or from_step_num > 2):
+            script = write_script(research, video_type="shorts", duration_feedback=f"Previous narration lasted {duration:.1f} seconds. Rewrite it to fit {config.SHORTS_MIN_SECONDS}-{config.SHORTS_MAX_SECONDS} seconds.")
+            for path in (script_file, os.path.join(config.OUTPUT_DIR, "script.json")):
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(script, f, indent=2)
+            audio_path = generate_narration(script, run_output_dir)
+            duration = _get_audio_duration_ms(audio_path) / 1000
+        if not config.SHORTS_MIN_SECONDS <= duration <= config.SHORTS_MAX_SECONDS:
+            raise ValueError(f"Short narration is {duration:.1f}s; required range is {config.SHORTS_MIN_SECONDS}–{config.SHORTS_MAX_SECONDS}s. Regenerate the script and narration.")
     print(f"\n  [OK] Audio: {audio_path}")
+    generation_metadata["narration_seconds"] = duration if args.shorts else None
+    generation_metadata["sources"] = research.get("earnings_call", {}).get("sources", [])
+    image_results = []
+    for idx in (1, 2, 3):
+        try:
+            with open(os.path.join(run_assets_dir, f"bg_{idx}.png.json"), encoding="utf-8") as image_meta:
+                image_results.append(json.load(image_meta))
+        except (OSError, ValueError):
+            pass
+    if image_results:
+        generation_metadata["image"]["artifacts"] = image_results
+    with open(os.path.join(run_output_dir, "generation.json"), "w", encoding="utf-8") as metadata_file:
+        json.dump(generation_metadata, metadata_file, indent=2)
 
     # ── 5. Video ──────────────────────────────────────────────
     banner("5 / 6  ·  Building video  [MoviePy]")
@@ -238,6 +278,12 @@ def run():
             render_device=args.device or None,
         )
     video_path = os.path.abspath(video_path)
+    if args.shorts:
+        from moviepy.editor import VideoFileClip
+        with VideoFileClip(video_path) as rendered:
+            rendered_duration = rendered.duration
+        if not config.SHORTS_MIN_SECONDS <= rendered_duration <= config.SHORTS_MAX_SECONDS:
+            raise ValueError(f"Rendered Short is {rendered_duration:.1f}s; expected {config.SHORTS_MIN_SECONDS}–{config.SHORTS_MAX_SECONDS}s.")
 
     # ── 6. Review ─────────────────────────────────────────────
     banner("6 / 6  ·  Human review  [Flask dashboard]")

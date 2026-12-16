@@ -3,17 +3,17 @@ Script Writer Agent — uses shared Gemini client with model fallback chain.
 """
 import json
 import re
-from agents.gemini_client import generate
+from agents.generation import generate
 
 
-def write_script(research: dict, video_type: str = "normal") -> dict:
+def write_script(research: dict, video_type: str = "normal", duration_feedback: str = "") -> dict:
     """
     Generates a narrated script for a YouTube video or YouTube Short.
-    video_type: "normal" (6-8 min, 9 sections) | "shorts" (50-60 sec, 3 sections)
+    video_type: "normal" (6-8 min, 9 sections) | "shorts" (60-90 sec, 3 sections)
     Returns structured JSON with sections, each containing narration + image_query.
     """
     if video_type == "shorts":
-        return _write_shorts_script(research)
+        return _write_shorts_script(research, duration_feedback)
     if "scorecard" in research or "price_trend" in research:
         return _write_earnings_long_script(research)
 
@@ -170,7 +170,7 @@ IMPORTANT:
 - Every narration field must contain COMPLETE, broadcast-ready sentences — no placeholders.
 - The entire script must feel like Kurzgesagt wrote it: cinematic, urgent, human."""
 
-    print("   → Writing script with Gemini...")
+    print("   → Writing script...")
     raw = generate(prompt)
     raw = re.sub(r"^```(?:json)?", "", raw).strip()
     raw = re.sub(r"```$", "", raw).strip()
@@ -321,7 +321,7 @@ Respond with ONLY a valid JSON object. No markdown fences:
   ]
 }}"""
 
-    print("   → Writing Earnings Long-Form script with Gemini...")
+    print("   → Writing Earnings Long-Form script...")
     raw = generate(prompt)
     raw = re.sub(r"^```(?:json)?", "", raw).strip()
     raw = re.sub(r"```$", "", raw).strip()
@@ -336,9 +336,9 @@ Respond with ONLY a valid JSON object. No markdown fences:
     return script
 
 
-def _write_shorts_script(research: dict) -> dict:
+def _write_shorts_script(research: dict, duration_feedback: str = "") -> dict:
     """
-    Generates a tight 50-60 second YouTube Shorts script (3 sections, vertical format).
+    Generates a 60-90 second YouTube Shorts script (3 sections, vertical format).
     """
     key_points_str = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(research.get("key_points", [])[:5]))
 
@@ -357,7 +357,7 @@ RULES FOR FINANCIAL SHORTS:
 - Section 3 (Call Takeaway / Guidance / CTA): Deliver at least 1 specific earnings-call takeaway or quantitative guidance number, the key watch item, and a punchy Beat or Miss subscribe CTA.
 """
 
-    prompt = f"""You are a viral YouTube Shorts scriptwriter for the finance channel 'Beat or Miss'. You write punchy, addictive 50-60 second vertical videos.
+    prompt = f"""You are a viral YouTube Shorts scriptwriter for the finance channel 'Beat or Miss'. You write engaging 60-90 second vertical videos.
 
 Video topic: {research.get("topic", "")}
 Title: {research.get("video_title", "")}
@@ -365,13 +365,13 @@ Hook question: {research.get("hook_question", "")}
 Key points:
 {key_points_str}
 {earnings_fact_section}
-Write a GRIPPING 50-60 second Shorts script. Rules:
+Write a GRIPPING 60-90 second Shorts script. Rules:
 - Hooks in the FIRST 3 words — no slow intros
 - Short, punchy sentences. Every second counts.
 - Vertical video style: concrete verified numbers, zero fluff
 - End with a watch-item teaser or question that drives comments/subscribes
-- 3 sections ONLY: hook (10-12s), content (30-35s), cta (8-10s)
-- Total narration must be 130-165 words maximum
+- 3 sections ONLY: hook (10-15s), content (35-50s), cta (15-25s)
+- Target 150-190 words, adjusted for natural spoken delivery.
 - NEVER name the section in the title field — title is INTERNAL only, not shown on screen
 
 Respond with ONLY a valid JSON object. No markdown fences, no extra text:
@@ -385,7 +385,7 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 1,
       "section_type": "hook",
       "title": "hook_internal",
-      "narration": "Open with the verdict and stock reaction, then the sharpest tension from the print. 2-3 punchy sentences MAX. About 30-35 words.",
+      "narration": "Open with the verdict and stock reaction, then the sharpest tension from the print. About 25-35 words.",
       "image_query": "financial stock chart reaction dark background",
       "image_query_2": "trading desk monitors stock price move",
       "image_query_3": "corporate glass building dusk",
@@ -398,7 +398,7 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 2,
       "section_type": "content",
       "title": "content_internal",
-      "narration": "Exact revenue & EPS vs consensus, followed by the key segment breakdowns, margins, CapEx/FCF, or one-off drivers that explain the quarter. 4-5 punchy sentences. About 85-100 words.",
+      "narration": "Exact revenue & EPS vs consensus, followed by segment breakdowns, margins, CapEx/FCF, or one-off drivers. About 80-105 words.",
       "image_query": "data center server aisle glowing lights",
       "image_query_2": "financial earnings spreadsheet metrics",
       "image_query_3": "high tech semiconductor hardware",
@@ -411,7 +411,7 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 3,
       "section_type": "cta",
       "title": "cta_internal",
-      "narration": "Deliver the key earnings call takeaway or guidance number and what to watch next, then CTA to subscribe to Beat or Miss. 20-25 words.",
+      "narration": "Deliver the key earnings call takeaway or guidance number and what to watch next, then CTA to subscribe to Beat or Miss. About 35-50 words.",
       "image_query": "executive conference call boardroom",
       "image_query_2": "financial district night skyline",
       "image_query_3": "market analyst reviewing earnings call notes",
@@ -424,13 +424,13 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
 }}
 
 IMPORTANT:
-- Total narration across ALL sections: 130-165 words maximum
+- Total narration should fit 60-90 seconds at a natural pace.
 - Each section narration must be complete, broadcast-ready sentences
 - image_query and image_query_2/3/4 must all be DIFFERENT specific Pexels visual search strings
 - title fields are INTERNAL labels only — they are never shown on screen"""
 
-    print("   → Writing Shorts script with Gemini...")
-    raw = generate(prompt)
+    print("   → Writing Shorts script...")
+    raw = generate(prompt + (f"\nDuration correction: {duration_feedback}" if duration_feedback else ""))
     raw = re.sub(r"^```(?:json)?", "", raw).strip()
     raw = re.sub(r"```$", "", raw).strip()
 
@@ -440,8 +440,8 @@ IMPORTANT:
 
     script = json.loads(match.group())
 
-    if "sections" not in script or len(script["sections"]) < 2:
-        raise ValueError("Shorts script returned too few sections.")
+    if len(script.get("sections", [])) != 3 or any(not s.get("narration", "").strip() for s in script["sections"]):
+        raise ValueError("Shorts script must contain three narrated sections.")
 
     # Tag it so the video creator knows
     script["video_type"] = "shorts"

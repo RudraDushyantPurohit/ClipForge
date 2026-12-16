@@ -62,6 +62,25 @@ GEMINI_MODEL = "gemini-3.8-flash"
 LLM_BACKEND = os.getenv("LLM_BACKEND", "agy")
 AGY_MODEL   = os.getenv("AGY_MODEL", "gemini-3.8-flash-high")
 
+# Providers: openai, google. Explicit legacy LLM_BACKEND selects Google.
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "google" if os.getenv("LLM_BACKEND") else "openai")
+# Connections: codex_cli for OpenAI, agy or gemini_api for Google.
+LLM_CONNECTION = os.getenv("LLM_CONNECTION", "codex_cli" if LLM_PROVIDER == "openai" else LLM_BACKEND)
+# Empty model means the provider default. Stage providers accept inherit, openai, google.
+LLM_MODEL = os.getenv("LLM_MODEL", "")
+RESEARCH_PROVIDER = os.getenv("RESEARCH_PROVIDER", "inherit")
+RESEARCH_MODEL = os.getenv("RESEARCH_MODEL", "")
+SCRIPT_PROVIDER = os.getenv("SCRIPT_PROVIDER", "inherit")
+SCRIPT_MODEL = os.getenv("SCRIPT_MODEL", "")
+IMAGE_PROVIDER = os.getenv("IMAGE_PROVIDER", "inherit")
+IMAGE_MODEL = os.getenv("IMAGE_MODEL", "")
+GOOGLE_CONNECTION = os.getenv("GOOGLE_CONNECTION", "agy")  # agy, gemini_api
+# Supported defaults: gpt-image-2.6-sunburst, gpt-image-2.6-flare.
+OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-sunburst")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+SHORTS_MIN_SECONDS = int(os.getenv("SHORTS_MIN_SECONDS", "60"))
+SHORTS_MAX_SECONDS = int(os.getenv("SHORTS_MAX_SECONDS", "90"))
+
 # ─────────────────────────────────────────
 #  Video Dimensions
 # ─────────────────────────────────────────
