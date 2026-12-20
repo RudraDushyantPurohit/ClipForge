@@ -52,7 +52,7 @@ def _parse_args():
     ap.add_argument("--fy", default="",
                     help="Fiscal year override, e.g. '2026' or 'FY26'")
     ap.add_argument("--shorts", action="store_true",
-                    help="Render a 60-90s vertical Short instead of the default 6-8 min video")
+                    help="Render a 60-120s vertical Short instead of the default 6-8 min video")
     ap.add_argument("--images-dir", default="",
                     help="Folder of per-section images (e.g. 1.png, 2.png). Skips card generation & Pexels.")
     ap.add_argument("--regen-cards", action="store_true",
