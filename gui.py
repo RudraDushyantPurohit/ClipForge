@@ -6,8 +6,10 @@ Open: http://localhost:7070
 Replaces pipeline.py + review/app.py entirely.
 One page controls everything: generate, review, edit, upload.
 """
-import os, sys, json, queue, threading, time, io, pickle, re, math, textwrap
+import os, sys, json, queue, threading, time, io, re, math, textwrap
+from dataclasses import asdict, replace
 from pathlib import Path
+from uuid import uuid4
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, ROOT)
@@ -18,6 +20,10 @@ from agents.researcher import load_banned_topics, save_banned_topics
 from flask import Flask, Response, jsonify, request, send_file, abort
 
 import config
+from agents.publish_metadata import PublicationDraft, prepare_youtube_metadata
+from publishing import publish_youtube, require_youtube_setup, upload_request, validate_short
+from uploader.router import UploadRejected
+from uploader.youtube import PRIVACY_CHOICES, validate_metadata
 
 # ── Lazy-import pipeline modules so GUI loads even if deps missing ──────────
 def _import(mod):
@@ -32,6 +38,7 @@ def _import(mod):
 
 _log_queue  = queue.Queue()
 _stop_event = threading.Event()   # set() to request pipeline stop
+_job_lock = threading.Lock()
 
 _state = {
     "running":        False,
@@ -54,6 +61,10 @@ _state = {
     "error":        None,
     "upload_pct":   0,
     "uploading":    False,
+    "upload_message": "",
+    "upload_id":    None,
+    "upload_draft": None,
+    "description":  "",
 }
 
 
@@ -228,14 +239,10 @@ def _build_description(script, research, video_type: str = "normal"):
 #  PIPELINE RUNNER  (runs in background thread)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "normal", focus_angle: str = ""):
+def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "normal", focus_angle: str = "",
+                  auto_upload=None):
     orig_stdout = sys.stdout
     sys.stdout = _Capture(orig_stdout)
-    _state["running"] = True
-    _state["error"]   = None
-    _state["stop_requested"] = False
-    _stop_event.clear()
-
     def _check_stop(after_stage: str):
         """Raise if user clicked Stop."""
         if _stop_event.is_set():
@@ -390,15 +397,29 @@ def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "norm
             _state["video_path"] = video_path
             _stage("video", "done")
         else:
-            vp_short = os.path.join(config.OUTPUT_DIR, "final_short.mp4")
-            vp_norm  = os.path.join(config.OUTPUT_DIR, "final_video.mp4")
-            vp = vp_short if os.path.exists(vp_short) else vp_norm
+            vp = os.path.join(config.OUTPUT_DIR, "final_short.mp4" if video_type == "shorts" else "final_video.mp4")
             _state["video_path"] = vp if os.path.exists(vp) else None
 
+        _check_stop("video")
+
         # ── Build description ─────────────────────────────────
-        if _state["research"] and _state["script"]:
-            _state["description"] = _build_description(
-                _state["script"], _state["research"], video_type=video_type)
+        if _state["video_path"] and _state["research"] and _state["script"]:
+            _state["upload_id"] = uuid4().hex
+            if video_type == "shorts":
+                try:
+                    _save_upload_draft(prepare_youtube_metadata(_state["script"], _state["research"]))
+                    if _state["upload_draft"].warning:
+                        _log(_state["upload_draft"].warning, "warn")
+                except ValueError as error:
+                    _log(f"YouTube details need review: {error}", "warn")
+            _state["description"] = _build_description(_state["script"], _state["research"], video_type=video_type)
+
+        if auto_upload is not None:
+            _check_stop("video")
+            if not _state["upload_draft"]:
+                raise UploadRejected("Prepare valid YouTube details before uploading this Short.")
+            validate_short(_state["video_path"])
+            _start_upload(_current_upload_request(auto_upload))
 
         _log("Pipeline complete!", "info")
         _log_queue.put(("done", ""))
@@ -420,8 +441,9 @@ def _run_pipeline(steps: list, topic_override: str = "", video_type: str = "norm
         _log(f"ERROR: {e}", "error")
         _log_queue.put(("error", str(e)))
     finally:
-        _state["running"] = False
         sys.stdout = orig_stdout
+        with _job_lock:
+            _state["running"] = False
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -458,19 +480,39 @@ def stream():
 
 @app.route("/api/run", methods=["POST"])
 def run_pipeline():
-    if _state["running"]:
-        return jsonify({"ok": False, "error": "Pipeline already running"})
-    body       = request.get_json(force=True) or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(ok=False, error="Send the run settings as JSON."), 400
     steps       = body.get("steps", ["research","script","images","narration","music","video"])
     topic       = body.get("topic", "").strip()
     focus_angle = body.get("focus_angle", "").strip()
     video_type  = body.get("video_type", "normal")
-    for s in steps:
-        if s in _state["stages"]: _state["stages"][s] = "pending"
-    _state["video_type"] = video_type
-    _stop_event.clear()
-    t = threading.Thread(target=_run_pipeline, args=(steps, topic, video_type, focus_angle), daemon=True)
-    t.start()
+    auto_upload = body.get("auto_upload")
+    if auto_upload is not None:
+        if not isinstance(auto_upload, dict) or video_type != "shorts" or "video" not in steps:
+            return jsonify(ok=False, error="Unattended upload requires rendering a new Short."), 400
+        try:
+            require_youtube_setup()
+            auto_upload = {key: value for key, value in auto_upload.items()
+                           if key in ("privacy", "made_for_kids", "contains_synthetic_media")}
+            auto_upload.setdefault("privacy", config.VIDEO_PRIVACY)
+            if auto_upload["privacy"] not in PRIVACY_CHOICES or any(
+                type(auto_upload.get(key, False)) is not bool for key in ("made_for_kids", "contains_synthetic_media")
+            ):
+                raise UploadRejected("Choose valid YouTube visibility and audience settings.")
+        except UploadRejected as error:
+            return jsonify(ok=False, error=str(error)), 400
+    with _job_lock:
+        if _state["running"] or _state["uploading"]:
+            return jsonify(ok=False, error="A render or upload is already running."), 409
+        for stage in steps:
+            if stage in _state["stages"]:
+                _state["stages"][stage] = "pending"
+        _state.update(running=True, video_type=video_type, stop_requested=False, error=None,
+                      video_path=None, thumb_path=None, upload_draft=None, upload_id=None,
+                      description="", yt_url=None, upload_pct=0, upload_message="")
+        _stop_event.clear()
+        threading.Thread(target=_run_pipeline, args=(steps, topic, video_type, focus_angle, auto_upload), daemon=True).start()
     return jsonify({"ok": True})
 
 
@@ -496,6 +538,7 @@ def status():
         "error":          _state.get("error"),
         "upload_pct":     _state.get("upload_pct", 0),
         "uploading":      _state.get("uploading", False),
+        "upload_message": _state["upload_message"],
         "video_type":     _state.get("video_type", "normal"),
     })
 
@@ -526,9 +569,9 @@ def get_output():
     s = _state.get("script") or {}
     r = _state.get("research") or {}
     return jsonify({
-        "title":       s.get("title", ""),
-        "description": _state.get("description", _build_description(s, r, _state.get("video_type","normal")) if s and r else ""),
-        "tags":        s.get("tags", []),
+        **_upload_details(),
+        "upload_id":   _state["upload_id"],
+        "is_short":    _state["video_type"] == "shorts",
         "sections":    s.get("sections", []),
         "topic":       r.get("topic", ""),
         "why_now":     r.get("why_now", ""),
@@ -537,17 +580,26 @@ def get_output():
 
 @app.route("/api/save-output", methods=["POST"])
 def save_output():
-    body = request.get_json(force=True) or {}
-    if _state["script"]:
-        if "title"       in body: _state["script"]["title"]       = body["title"]
-        if "description" in body: _state["script"]["description"] = body["description"]
-        if "tags"        in body: _state["script"]["tags"]        = body["tags"]
-    if "description" in body:
-        _state["description"] = body["description"]
-    # Persist script to disk
-    if _state["script"]:
-        with open(f"{config.OUTPUT_DIR}/script.json", "w") as f:
-            json.dump(_state["script"], f, indent=2)
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(ok=False, error="Send upload details as JSON."), 400
+    with _job_lock:
+        if _state["running"] or _state["uploading"] or body.get("upload_id", _state["upload_id"]) != _state["upload_id"]:
+            return jsonify(ok=False, error="The active video changed or a job is in progress. Reload the review."), 409
+        fields = _upload_details()
+        details = {key: body.get(key, fields[key]) for key in ("title", "description", "tags")}
+        try:
+            validate_metadata(**details)
+        except UploadRejected as error:
+            return jsonify(ok=False, error=str(error)), 400
+        if _state["video_type"] == "shorts":
+            draft = _state["upload_draft"] or PublicationDraft("", "", ())
+            _save_upload_draft(replace(draft, **details))
+        elif _state["script"]:
+            _state["script"].update(details)
+            _state["description"] = details["description"]
+            with open(Path(config.OUTPUT_DIR) / "script.json", "w", encoding="utf-8") as file:
+                json.dump(_state["script"], file, indent=2)
     return jsonify({"ok": True})
 
 
@@ -561,6 +613,17 @@ def regen_description():
         from agents.generation import generate
         script   = _state["script"]
         research = _state["research"]
+        if _state["video_type"] == "shorts":
+            upload_id = _state["upload_id"]
+            if not upload_id or _state["running"] or _state["uploading"]:
+                return jsonify(ok=False, error="Wait for the current job to finish."), 409
+            draft = prepare_youtube_metadata(script, research)
+            with _job_lock:
+                if upload_id != _state["upload_id"] or _state["running"] or _state["uploading"]:
+                    return jsonify(ok=False, error="The active video changed. Reload the review."), 409
+                _save_upload_draft(draft)
+                _state["upload_id"] = uuid4().hex
+                return jsonify(ok=True, **asdict(draft), upload_id=_state["upload_id"])
         prompt = f"""Write a compelling YouTube video description for this video.
 
 Title: {script.get('title','')}
@@ -587,118 +650,103 @@ Return ONLY the description text, no explanation."""
 
 @app.route("/api/regenerate-thumbnail", methods=["POST"])
 def regen_thumbnail():
-    if not _state.get("script"):
-        return jsonify({"ok": False, "error": "No script loaded"})
-    body = request.get_json(force=True) or {}
-
-    # Allow title override for thumbnail
-    if "title" in body and _state["script"]:
-        _state["script"]["title"] = body["title"]
-
-    try:
-        image_map_int = {int(k): v for k, v in _state.get("image_map", {}).items()}
-        thumb = _make_thumbnail(_state["script"], image_map_int, config.OUTPUT_DIR)
-        _state["thumb_path"] = thumb
-        return jsonify({"ok": True, "ts": int(time.time())})
-    except Exception as e:
-        return jsonify({"ok": False, "error": str(e)})
+    body = request.get_json(silent=True) or {}
+    with _job_lock:
+        if not _state.get("script") or _state["running"] or _state["uploading"]:
+            return jsonify(ok=False, error="Open a finished video before changing its thumbnail."), 409
+        try:
+            script = {**_state["script"], "title": body.get("title", _upload_details()["title"])}
+            image_map = {int(k): v for k, v in _state["image_map"].items()}
+            _state["thumb_path"] = _make_thumbnail(script, image_map, config.OUTPUT_DIR)
+            return jsonify(ok=True, ts=int(time.time()))
+        except Exception as error:
+            return jsonify(ok=False, error=str(error))
 
 
 # ── YouTube upload ────────────────────────────────────────────────────────────
 
+def _save_upload_draft(draft):
+    with open(Path(config.OUTPUT_DIR) / "youtube_draft.json", "w", encoding="utf-8") as file:
+        json.dump(asdict(draft), file, ensure_ascii=False, indent=2)
+    _state["upload_draft"] = draft
+
+
+def _upload_details():
+    draft = _state["upload_draft"]
+    if draft:
+        return asdict(draft)
+    script = _state.get("script") or {}
+    return {"title": script.get("title", ""), "description": _state["description"],
+            "tags": script.get("tags", [])}
+
+
+def _current_upload_request(options):
+    draft = _state["upload_draft"]
+    if draft and draft.expired():
+        raise UploadRejected("The market coverage expired. Refresh the YouTube details before uploading.")
+    return upload_request(_state["video_path"], {**_upload_details(), **options},
+                          is_short=_state["video_type"] == "shorts", thumbnail_path=_state["thumb_path"])
+
+
+def _start_upload(confirmed):
+    _state.update(uploading=True, upload_pct=0, yt_url=None, upload_message="")
+
+    def run_upload():
+        try:
+            result = publish_youtube(confirmed, lambda value: _state.update(upload_pct=value))
+            if result.status == "submitted":
+                _state.update(upload_pct=0, upload_message=result.message)
+                _log(result.message)
+                return
+            if result.status != "uploaded":
+                raise UploadRejected(result.message)
+            _state.update(yt_url=result.url, upload_pct=100,
+                          upload_message=result.message or f"Uploaded as {result.privacy}.")
+            _log(f"YouTube upload: {result.url}")
+            if result.message:
+                _log(result.message, "warn")
+        except UploadRejected as error:
+            _state["upload_message"] = str(error)
+            _log(str(error), "error")
+        except Exception:
+            _state["upload_message"] = "Upload status unavailable. Check YouTube Studio before retrying."
+            _log(_state["upload_message"], "error")
+        finally:
+            with _job_lock:
+                _state["uploading"] = False
+
+    threading.Thread(target=run_upload, daemon=True).start()
+
+
 @app.route("/api/yt-status")
 def yt_status():
-    token_ok = os.path.exists("youtube_token.pickle")
-    secret_ok = os.path.exists(config.YOUTUBE_CLIENT_SECRET)
-    return jsonify({"token": token_ok, "secret": secret_ok})
+    if config.YOUTUBE_UPLOAD_PROVIDER == "buffer":
+        return jsonify(provider="buffer", token=bool(config.BUFFER_CHANNEL_ID),
+                       secret=bool(config.BUFFER_API_KEY), channel_id=config.BUFFER_CHANNEL_ID)
+    return jsonify(token=Path(config.YOUTUBE_TOKEN_FILE).is_file(),
+                   secret=Path(config.YOUTUBE_CLIENT_SECRET).is_file(), channel_id=config.YOUTUBE_CHANNEL_ID,
+                   provider="google")
+
 
 @app.route("/api/upload", methods=["POST"])
 def upload():
-    if _state.get("uploading"):
-        return jsonify({"ok": False, "error": "Upload already in progress"})
-    if not _state.get("video_path") or not os.path.exists(_state["video_path"]):
-        return jsonify({"ok": False, "error": "No video to upload"})
-
-    body    = request.get_json(force=True) or {}
-    privacy = body.get("privacy", config.VIDEO_PRIVACY)
-    publish_at = body.get("publish_at", "").strip()   # RFC 3339 datetime or ""
-
-    def _do_upload():
-        _state["uploading"]  = True
-        _state["upload_pct"] = 0
-        _state["yt_url"]     = None
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify(ok=False, error="Send upload settings as JSON."), 400
+    with _job_lock:
+        if _state["running"] or _state["uploading"]:
+            return jsonify(ok=False, error="A render or upload is already running."), 409
+        if body.get("upload_id", _state["upload_id"]) != _state["upload_id"]:
+            return jsonify(ok=False, error="The active video changed. Reload the review."), 409
+        if not _state["video_path"] or not Path(_state["video_path"]).is_file():
+            return jsonify(ok=False, error="No video to upload."), 400
         try:
-            import pickle as pkl
-            from googleapiclient.discovery import build
-            from googleapiclient.http import MediaFileUpload
-            from google_auth_oauthlib.flow import InstalledAppFlow
-
-            TOKEN_FILE = "youtube_token.pickle"
-            creds = None
-            if os.path.exists(TOKEN_FILE):
-                with open(TOKEN_FILE, "rb") as f: creds = pkl.load(f)
-            if not creds or not creds.valid:
-                flow = InstalledAppFlow.from_client_secrets_file(
-                    config.YOUTUBE_CLIENT_SECRET, config.YOUTUBE_SCOPES)
-                creds = flow.run_local_server(port=8080)
-                with open(TOKEN_FILE, "wb") as f: pkl.dump(creds, f)
-
-            yt = build("youtube", "v3", credentials=creds)
-            script = _state["script"] or {}
-            desc   = _state.get("description", script.get("description",""))
-
-            body_data = {
-                "snippet": {
-                    "title":       script.get("title",""),
-                    "description": desc,
-                    "tags":        script.get("tags",[]),
-                    "categoryId":  config.VIDEO_CATEGORY_ID,
-                },
-                "status": {
-                    # If scheduling: upload as private, YouTube publishes at publishAt
-                    "privacyStatus":           "private" if publish_at else privacy,
-                    "selfDeclaredMadeForKids": False,
-                },
-            }
-            if publish_at:
-                body_data["status"]["publishAt"] = publish_at
-
-            media = MediaFileUpload(
-                _state["video_path"], mimetype="video/mp4",
-                resumable=True, chunksize=5*1024*1024,
-            )
-            req = yt.videos().insert(part=",".join(body_data.keys()),
-                                     body=body_data, media_body=media)
-            response = None
-            while response is None:
-                status_chunk, response = req.next_chunk()
-                if status_chunk:
-                    _state["upload_pct"] = int(status_chunk.progress() * 100)
-
-            video_id = response["id"]
-
-            # Upload thumbnail if available
-            if _state.get("thumb_path") and os.path.exists(_state["thumb_path"]):
-                try:
-                    yt.thumbnails().set(
-                        videoId=video_id,
-                        media_body=MediaFileUpload(
-                            _state["thumb_path"], mimetype="image/jpeg")
-                    ).execute()
-                except: pass
-
-            _state["yt_url"]     = f"https://www.youtube.com/watch?v={video_id}"
-            _state["upload_pct"] = 100
-            _log(f"Uploaded! {_state['yt_url']}")
-
-        except Exception as e:
-            _log(f"Upload error: {e}", "error")
-            _state["error"] = str(e)
-        finally:
-            _state["uploading"] = False
-
-    threading.Thread(target=_do_upload, daemon=True).start()
-    return jsonify({"ok": True})
+            require_youtube_setup()
+            confirmed = _current_upload_request(body)
+        except UploadRejected as error:
+            return jsonify(ok=False, error=str(error)), 400
+        _start_upload(confirmed)
+    return jsonify(ok=True)
 
 
 # ── Settings read / write ─────────────────────────────────────────────────────

@@ -157,8 +157,12 @@ REVIEW_PORT = 5050
 # ─────────────────────────────────────────
 #  YouTube Upload
 # ─────────────────────────────────────────
-YOUTUBE_CLIENT_SECRET = "client_secret.json"   # OAuth credentials file (see SETUP.md)
-YOUTUBE_SCOPES        = ["https://www.googleapis.com/auth/youtube.upload"]
+YOUTUBE_CHANNEL_ID    = os.getenv("YOUTUBE_CHANNEL_ID", "").strip()
+YOUTUBE_UPLOAD_PROVIDER = os.getenv("YOUTUBE_UPLOAD_PROVIDER", "google").strip().lower()
+BUFFER_API_KEY = os.getenv("BUFFER_API_KEY", "").strip()
+BUFFER_CHANNEL_ID = os.getenv("BUFFER_CHANNEL_ID", "").strip()
+YOUTUBE_CLIENT_SECRET = os.getenv("YOUTUBE_CLIENT_SECRET", "client_secret.json")
+YOUTUBE_TOKEN_FILE    = os.getenv("YOUTUBE_TOKEN_FILE", "youtube_token.json")
 VIDEO_CATEGORY_ID     = "27"       # 27 = Education
 VIDEO_PRIVACY         = "public"   # "public" | "unlisted" | "private"
 

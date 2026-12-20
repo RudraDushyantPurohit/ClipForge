@@ -90,10 +90,64 @@ See `python pipeline.py --help` and `python rerender.py --help` for model, stage
 ## Optional services
 
 Pexels provides stock images for non-card workflows when `PEXELS_API_KEY` is configured.
-To upload, enable the YouTube Data API in Google Cloud and create desktop OAuth credentials.
-Save the downloaded file locally as `client_secret.json`.
-The first authorization creates `youtube_token.pickle`.
-Both files and `.env` are ignored by Git. Keep them private.
+### YouTube authorization
+
+To use Buffer instead of a Google OAuth client, configure these values in `.env`:
+
+```dotenv
+YOUTUBE_UPLOAD_PROVIDER=buffer
+BUFFER_API_KEY=your_buffer_key
+BUFFER_CHANNEL_ID=your_buffer_channel_id
+```
+
+Give the key `account:read`, `assets:write`, `posts:write`, and `posts:read` permissions.
+Run `python -m uploader.buffer channels` to list connected YouTube channels and their Buffer IDs.
+Keep the key private. On Atlas, set the same environment variables for the worker.
+The optional `YOUTUBE_CHANNEL_ID` must match the connected YouTube channel if set.
+Buffer receives the MP4 and posts immediately after approval or explicit unattended opt-in.
+Public is the unattended default. Buffer may report a pending post before YouTube delivery completes.
+Repeat the upload command to refresh a pending receipt, or check the Buffer dashboard.
+Buffer uploads support MP4 files up to 100 MiB. Native YouTube keyword tags and custom thumbnails are unavailable through Buffer.
+Generated hashtags in the description are published. Keyword tags remain local.
+Do not share the API key in chat or commit it to version control.
+
+For the direct Google provider, set `YOUTUBE_UPLOAD_PROVIDER=google` and follow these steps.
+
+1. Enable YouTube Data API v3 in Google Cloud and create a Desktop app OAuth client.
+2. Save the downloaded client JSON as `client_secret.json` or set `YOUTUBE_CLIENT_SECRET` in `.env`.
+3. Set `YOUTUBE_CHANNEL_ID` to the destination channel ID. Set `YOUTUBE_TOKEN_FILE` if you use a different token path.
+4. Run `python -m uploader.youtube authorize` and select the matching YouTube channel in the browser.
+
+The command verifies the channel and saves `youtube_token.json`. Run it once if you used the old `youtube_token.pickle` file.
+Use a separate token path for each channel. Keep both credential files outside version control.
+Google OAuth refresh tokens for external apps in Testing can expire after seven days. [Google OAuth documentation](https://developers.google.com/identity/protocols/oauth2#expiration)
+
+### Upload a Short
+
+The CLI opens an editable approval page by default. Add `--auto-upload youtube` to upload after rendering with no approval page.
+Studio offers the same per-run choice when you select YouTube Shorts. Unattended uploads default to public.
+
+```powershell
+python pipeline.py --shorts --topic "ORCL Q2 FY2027" --auto-upload youtube --upload-privacy private
+python pipeline.py --shorts --upload-existing output/orcl-q2-fy2027/final_short.mp4 --auto-upload youtube
+```
+
+For an existing MP4, keep its `script.json` and `research.json` beside it.
+Use `--upload-metadata` with a JSON object to override the generated `title`, `description`, or `tags` for a CLI run.
+Use `--upload-thumbnail` to supply a cover. Use `--synthetic-media` when the video requires disclosure of realistic altered or synthetic content.
+
+ClipForge uses market coverage published within 48 hours. When no fresh coverage is available, it uses the clip research.
+If coverage expires during approval, refresh the YouTube details and review them before uploading.
+For scheduling, Studio uploads a private video and asks YouTube to publish it at the chosen time.
+
+`output/uploads.sqlite3` stores upload receipts. Repeating the same video and channel returns the saved result.
+If an upload result is uncertain, check the target channel in YouTube Studio. Keep the receipt if the video exists.
+
+Buffer backlog includes scheduled publishing, multipart uploads, and support for additional social networks.
+If the video is absent and the original process has stopped, remove only its `uncertain` or `in_progress` row before retrying.
+
+Python projects can import `YouTubeUploader` from `uploader.youtube` and `UploadRequest` from `uploader.router`.
+Pass your own channel ID, OAuth client path, token path, category, and prepared metadata to use the adapter directly.
 
 ## Troubleshooting
 

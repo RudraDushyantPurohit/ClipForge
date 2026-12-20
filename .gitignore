@@ -20,6 +20,8 @@ ENV/
 # ── Secrets — NEVER commit these ─────────
 client_secret.json
 youtube_token.pickle
+youtube_token.json
+.youtube-token-*.tmp
 .env
 *.pickle
 *.pkl

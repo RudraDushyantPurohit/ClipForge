@@ -273,7 +273,7 @@
             Your browser does not support the video tag.
           </video>
         </div>
-        <div class="research-strip" id="tags-strip"></div>
+        <img id="upload-cover" alt="YouTube thumbnail" style="max-width:100%" hidden>
       </div>
     </div>
 
@@ -282,11 +282,25 @@
 
       <!-- Info -->
       <div class="card">
-        <div class="card-header">📋 Video info</div>
-        <div class="card-body">
-          <div class="info-title" id="vid-title"></div>
-          <div class="info-desc"  id="vid-desc"></div>
-          <div class="why-box"><strong>Why now?</strong> <span id="why-now"></span></div>
+        <div class="card-header">YouTube upload details</div>
+        <div class="card-body" style="display:grid;gap:8px">
+          <div id="channel"></div>
+          <div id="metadata-status"></div>
+          <label for="vid-title">Title</label>
+          <input id="vid-title" maxlength="100" required>
+          <label for="vid-desc">Description</label>
+          <textarea id="vid-desc" rows="5"></textarea>
+          <label for="vid-tags">Tags, one per line</label>
+          <textarea id="vid-tags" rows="4"></textarea>
+          <label for="vid-privacy">Visibility</label>
+          <select id="vid-privacy">
+            <option value="private">Private</option>
+            <option value="unlisted">Unlisted</option>
+            <option value="public">Public</option>
+          </select>
+          <label><input type="checkbox" id="vid-kids"> Made for kids</label>
+          <label><input type="checkbox" id="vid-synthetic"> Contains realistic altered or synthetic media</label>
+          <button type="button" id="refresh-metadata" onclick="refreshMetadata()" hidden>Refresh YouTube details</button>
         </div>
       </div>
 
@@ -303,10 +317,10 @@
         <div class="card-header">✅ Your decision</div>
         <div class="card-body">
           <button class="btn btn-approve" id="btn-approve" onclick="decide('approve')">
-            ✅ Looks great — upload to YouTube
+            Approve and upload to YouTube
           </button>
           <button class="btn btn-reject" id="btn-reject" onclick="decide('reject')">
-            ❌ Reject — don't upload
+            Reject video
           </button>
           <div class="decision-banner" id="decision-banner"></div>
         </div>
@@ -317,6 +331,46 @@
 </div>
 
 <script>
+function showMetadata(data) {
+  const fields = data.upload;
+  document.getElementById('channel').textContent = data.channel_id ? `${data.provider === 'buffer' ? 'Buffer' : 'YouTube'} channel: ${data.channel_id}` : 'Configure a channel to upload.';
+  if (data.provider === 'buffer') document.getElementById('channel').textContent += ' | Keyword tags stay local. Hashtags in the description are published.';
+  document.getElementById('metadata-status').textContent = fields.warning ||
+    (fields.market_published_at ? `Market coverage dated ${new Date(fields.market_published_at).toLocaleString()}` : '');
+  document.getElementById('vid-title').value = fields.title;
+  document.getElementById('vid-desc').value = fields.description;
+  document.getElementById('vid-tags').value = fields.tags.join('\n');
+  document.getElementById('vid-privacy').value = fields.privacy;
+  document.getElementById('vid-kids').checked = fields.made_for_kids;
+  document.getElementById('vid-synthetic').checked = fields.contains_synthetic_media;
+  document.getElementById('refresh-metadata').hidden = !data.can_refresh;
+}
+
+function showError(message) {
+  const banner = document.getElementById('decision-banner');
+  banner.className = 'decision-banner rejected';
+  banner.textContent = message;
+  banner.style.display = 'block';
+}
+
+async function refreshMetadata() {
+  const button = document.getElementById('refresh-metadata');
+  button.disabled = true;
+  document.getElementById('btn-approve').disabled = true;
+  try {
+    const result = await fetch('/api/refresh', {method: 'POST'});
+    const data = await result.json();
+    if (!result.ok) throw Error(data.error);
+    showMetadata(data);
+    document.getElementById('decision-banner').style.display = 'none';
+  } catch (error) {
+    showError(error.message);
+  } finally {
+    button.disabled = false;
+    document.getElementById('btn-approve').disabled = false;
+  }
+}
+
 async function load() {
   const res  = await fetch('/api/data');
   const data = await res.json();
@@ -324,22 +378,13 @@ async function load() {
   document.getElementById('loading').style.display = 'none';
   document.getElementById('main').style.display    = 'block';
 
-  const script   = data.script   || {};
-  const research = data.research || {};
-
-  // Title & description
-  document.getElementById('vid-title').textContent = script.title || research.video_title || '—';
-  document.getElementById('vid-desc').textContent  = script.description || research.description || '';
-  document.getElementById('why-now').textContent   = research.why_now || '';
-
-  // Tags
-  const strip = document.getElementById('tags-strip');
-  (research.tags || script.tags || []).forEach(tag => {
-    const el = document.createElement('span');
-    el.className = 'tag';
-    el.textContent = '#' + tag;
-    strip.appendChild(el);
-  });
+  const script = data.script || {};
+  showMetadata(data);
+  if (data.has_thumbnail) {
+    const cover = document.getElementById('upload-cover');
+    cover.src = '/thumbnail';
+    cover.hidden = false;
+  }
 
   // Script sections
   const list = document.getElementById('script-list');
@@ -348,12 +393,17 @@ async function load() {
     item.className = 'section-item';
     item.innerHTML = `
       <div class="section-meta">
-        <span class="section-num">${s.id}</span>
-        <span class="section-title">${s.title}</span>
-        <span class="section-type">${s.section_type}</span>
+        <span class="section-num"></span>
+        <span class="section-title"></span>
+        <span class="section-type"></span>
       </div>
-      <div class="section-narr">${s.narration.substring(0, 120)}${s.narration.length > 120 ? '…' : ''}</div>
+      <div class="section-narr"></div>
     `;
+    item.querySelector('.section-num').textContent = s.id;
+    item.querySelector('.section-title').textContent = s.title;
+    item.querySelector('.section-type').textContent = s.section_type;
+    const narration = s.narration || '';
+    item.querySelector('.section-narr').textContent = narration.slice(0, 120) + (narration.length > 120 ? '…' : '');
     list.appendChild(item);
   });
 }
@@ -362,15 +412,35 @@ async function decide(action) {
   document.getElementById('btn-approve').disabled = true;
   document.getElementById('btn-reject').disabled  = true;
 
-  const res = await fetch('/api/' + action, { method: 'POST' });
-  const { status } = await res.json();
+  let status;
+  try {
+    const fields = {
+      title: document.getElementById('vid-title').value.trim(),
+      description: document.getElementById('vid-desc').value,
+      tags: document.getElementById('vid-tags').value.split('\n').map(tag => tag.trim()).filter(Boolean),
+      privacy: document.getElementById('vid-privacy').value,
+      made_for_kids: document.getElementById('vid-kids').checked,
+      contains_synthetic_media: document.getElementById('vid-synthetic').checked,
+    };
+    const res = await fetch('/api/' + action, {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(fields),
+    });
+    const data = await res.json();
+    if (!res.ok) throw Error(data.error);
+    status = data.status;
+  } catch (error) {
+    showError(error.message);
+    document.getElementById('btn-approve').disabled = false;
+    document.getElementById('btn-reject').disabled = false;
+    return;
+  }
 
   const banner = document.getElementById('decision-banner');
   const badge  = document.getElementById('status-badge');
 
   if (status === 'approved') {
     banner.className = 'decision-banner approved';
-    banner.textContent = '✅ Approved! Uploading to YouTube now…\nThis window will close shortly.';
+    banner.textContent = 'Approved. Upload progress appears in the terminal.';
     badge.textContent = '✅ Approved';
     badge.style.color = 'var(--emerald)';
   } else {

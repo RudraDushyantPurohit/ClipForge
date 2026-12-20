@@ -386,6 +386,21 @@ input[type=range]{width:100%;accent-color:var(--primary)}
             </div>
           </div>
 
+          <div id="auto-upload-panel" hidden>
+            <label><input type="checkbox" id="auto-upload" onchange="document.getElementById('auto-upload-options').hidden = !this.checked"> Upload this Short to YouTube after rendering</label>
+            <div id="auto-upload-options" hidden>
+              <div class="help-text youtube-channel"></div>
+              <label for="auto-upload-privacy">Visibility</label>
+              <select id="auto-upload-privacy">
+                <option value="public">Public</option>
+                <option value="unlisted">Unlisted</option>
+                <option value="private">Private</option>
+              </select>
+              <label><input type="checkbox" id="auto-upload-kids"> Made for kids</label>
+              <label><input type="checkbox" id="auto-upload-synthetic"> Contains realistic altered or synthetic media</label>
+            </div>
+          </div>
+
           <div style="display:grid;grid-template-columns:1fr auto;gap:8px">
             <button class="btn btn-primary btn-full" id="gen-btn" onclick="startGeneration()" style="padding:13px">
               🚀 Generate Full Video
@@ -449,13 +464,13 @@ input[type=range]{width:100%;accent-color:var(--primary)}
         <div class="review-right">
           <div class="edit-panel">
             <div class="field-label" style="margin-bottom:4px">Video Title</div>
-            <input type="text" id="edit-title" placeholder="Video title…" oninput="markDirty()">
-            <div class="help-text">Keep under 70 characters for best YouTube display.</div>
+            <input type="text" id="edit-title" maxlength="100" placeholder="Video title…" oninput="markDirty()">
+            <div class="help-text" id="metadata-status"></div>
 
             <div>
               <div class="flex-row" style="margin-bottom:6px">
                 <div class="field-label" style="margin:0">Description</div>
-                <button class="btn btn-ghost" style="padding:4px 10px;font-size:11px" onclick="regenDescription()">✨ AI Rewrite</button>
+                <button class="btn btn-ghost" id="metadata-refresh" style="padding:4px 10px;font-size:11px" onclick="regenDescription(this)">AI Rewrite</button>
               </div>
               <textarea id="edit-desc" rows="12" style="font-size:12px" placeholder="Video description…" oninput="markDirty()"></textarea>
             </div>
@@ -477,6 +492,9 @@ input[type=range]{width:100%;accent-color:var(--primary)}
 
           <div class="upload-section">
             <div style="font-size:12px;font-weight:600;color:var(--dim);margin-bottom:10px">Upload to YouTube</div>
+            <div class="help-text youtube-channel"></div>
+            <label><input type="checkbox" id="upload-kids"> Made for kids</label>
+            <label><input type="checkbox" id="upload-synthetic"> Contains realistic altered or synthetic media</label>
 
             <!-- Tab switcher -->
             <div style="display:flex;gap:4px;margin-bottom:10px">
@@ -501,16 +519,11 @@ input[type=range]{width:100%;accent-color:var(--primary)}
             <!-- Schedule pane -->
             <div id="upane-schedule" style="display:none">
               <div style="font-size:11px;color:var(--muted);margin-bottom:8px;line-height:1.5">
-                Video uploads immediately but goes public at the chosen date &amp; time.<br>
-                Requires a <strong style="color:var(--dim)">verified YouTube channel</strong>.
+                Video uploads as private and goes public at the chosen time.
               </div>
               <div style="display:flex;flex-direction:column;gap:8px">
                 <input type="datetime-local" id="schedule-datetime" style="font-size:12px;background:var(--surface2);border:1px solid var(--border);border-radius:var(--r-sm);color:var(--text);padding:7px 10px;outline:none;width:100%;color-scheme:dark">
                 <div class="upload-row">
-                  <select id="schedule-privacy" style="flex:1">
-                    <option value="public">Public at scheduled time</option>
-                    <option value="unlisted">Unlisted at scheduled time</option>
-                  </select>
                   <button class="btn btn-amber" id="schedule-btn" onclick="scheduleUpload()">
                     📅 Schedule
                   </button>
@@ -840,6 +853,7 @@ function setFormat(type) {
   _videoType = type;
   document.getElementById('fmt-normal').classList.toggle('fmt-active', type === 'normal');
   document.getElementById('fmt-shorts').classList.toggle('fmt-active', type === 'shorts');
+  document.getElementById('auto-upload-panel').hidden = type !== 'shorts';
   // Update generate button label
   document.getElementById('gen-btn').textContent =
     type === 'shorts' ? '📱 Generate YouTube Short' : '🚀 Generate Full Video';
@@ -879,12 +893,23 @@ function startGeneration() {
   clearConsole();
   setRunning(true);
 
+  const autoUpload = _videoType === 'shorts' && document.getElementById('auto-upload').checked;
+  const autoOptions = autoUpload ? {
+    privacy: document.getElementById('auto-upload-privacy').value,
+    made_for_kids: document.getElementById('auto-upload-kids').checked,
+    contains_synthetic_media: document.getElementById('auto-upload-synthetic').checked,
+  } : null;
   fetch('/api/run', {
     method: 'POST',
     headers: {'Content-Type':'application/json'},
-    body: JSON.stringify({steps, topic, focus_angle, video_type: _videoType})
+    body: JSON.stringify({steps, topic, focus_angle, video_type: _videoType, auto_upload: autoOptions})
   }).then(r => r.json()).then(d => {
     if (!d.ok) { _log('Error: '+d.error, 'log-error'); setRunning(false); return; }
+    document.getElementById('auto-upload').checked = false;
+    document.getElementById('auto-upload-options').hidden = true;
+    document.getElementById('auto-upload-privacy').value = 'public';
+    document.getElementById('auto-upload-kids').checked = false;
+    document.getElementById('auto-upload-synthetic').checked = false;
     _log('Pipeline started…');
     startSSE();
   });
@@ -963,16 +988,21 @@ function pollStatus() {
     for (const [name, status] of Object.entries(d.stages)) updateStage(name, status);
     // Upload progress
     if (d.uploading) {
+      document.getElementById('yt-url-wrap').style.display = 'none';
       document.getElementById('upload-progress-wrap').style.display = 'block';
       document.getElementById('upload-progress-fill').style.width = d.upload_pct+'%';
-      document.getElementById('upload-status').textContent = `Uploading… ${d.upload_pct}%`;
+      document.getElementById('upload-status').textContent = d.upload_pct >= 99 ? 'Completing YouTube upload…' : `Uploading… ${d.upload_pct}%`;
       setTimeout(pollStatus, 800);
     } else if (d.upload_pct === 100 && d.yt_url) {
       document.getElementById('upload-progress-fill').style.width = '100%';
-      document.getElementById('upload-status').textContent = 'Uploaded!';
+      document.getElementById('upload-status').textContent = d.upload_message;
       document.getElementById('yt-url-wrap').style.display = 'block';
       const link = document.getElementById('yt-url-link');
       link.href = d.yt_url; link.textContent = d.yt_url;
+    } else if (d.upload_message || d.running) {
+      document.getElementById('upload-progress-wrap').style.display = 'none';
+      document.getElementById('yt-url-wrap').style.display = 'none';
+      document.getElementById('upload-status').textContent = d.upload_message || '';
     }
   });
 }
@@ -989,9 +1019,14 @@ function checkYtStatus() {
     const td = document.getElementById('yt-token-dot');
     const tl = document.getElementById('yt-token-label');
     sd.className = 'yt-dot '+(d.secret?'ok':'bad');
-    sl.textContent = d.secret ? 'client_secret.json ✓' : 'client_secret.json missing';
+    sl.textContent = d.provider === 'buffer' ? (d.secret ? 'Buffer API key configured' : 'Buffer API key missing') : (d.secret ? 'OAuth client file found' : 'OAuth client file missing');
     td.className = 'yt-dot '+(d.token?'ok':'bad');
-    tl.textContent = d.token ? 'Auth token ✓' : 'Not authenticated';
+    tl.textContent = d.provider === 'buffer' ? (d.token ? 'Buffer channel configured' : 'Buffer channel missing') : (d.token ? 'Auth token found' : 'YouTube authorization required');
+    document.getElementById('utab-schedule').hidden = d.provider === 'buffer';
+    if (d.provider === 'buffer') document.querySelectorAll('.youtube-channel').forEach(el => el.title = 'Buffer publishes description hashtags. Keyword tags and the custom thumbnail remain local.');
+    document.querySelectorAll('.youtube-channel').forEach(el => {
+      el.textContent = (d.channel_id ? `${d.provider === 'buffer' ? 'Buffer' : 'YouTube'} channel: ${d.channel_id}` : 'Configure a channel to upload.') + (d.provider === 'buffer' ? ' Description hashtags are published. Keyword tags and custom thumbnails stay local.' : '');
+    });
   });
 }
 checkYtStatus();
@@ -1002,6 +1037,26 @@ setInterval(checkYtStatus, 10000);
 // ══════════════════════════════════════════════════════════
 let _currentTags = [];
 let _dirty = false;
+let _reviewUploadId = null;
+
+function showUploadDetails(d) {
+  document.getElementById('edit-title').value = d.title || '';
+  document.getElementById('edit-desc').value = d.description || '';
+  document.getElementById('metadata-status').textContent = d.warning ||
+    (d.market_published_at ? `Market coverage dated ${new Date(d.market_published_at).toLocaleString()}` : '');
+  _currentTags = d.tags || [];
+  _reviewUploadId = d.upload_id;
+  renderTags();
+}
+
+function editedUploadDetails() {
+  return {
+    title: document.getElementById('edit-title').value.trim(),
+    description: document.getElementById('edit-desc').value,
+    tags: _currentTags,
+    upload_id: _reviewUploadId,
+  };
+}
 
 function loadReviewData() {
   // Video
@@ -1029,10 +1084,8 @@ function loadReviewData() {
   });
   // Script data
   fetch('/api/output').then(r=>r.json()).then(d => {
-    document.getElementById('edit-title').value  = d.title  || '';
-    document.getElementById('edit-desc').value   = d.description || '';
-    _currentTags = d.tags || [];
-    renderTags();
+    showUploadDetails(d);
+    document.getElementById('metadata-refresh').textContent = d.is_short ? 'Refresh YouTube details' : 'AI Rewrite';
     // Info
     if (d.topic) {
       document.getElementById('video-info').style.display = 'block';
@@ -1078,28 +1131,27 @@ function markDirty() {
 }
 
 function saveEdits() {
-  const title = document.getElementById('edit-title').value.trim();
-  const desc  = document.getElementById('edit-desc').value;
   fetch('/api/save-output', {
     method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({title, description: desc, tags: _currentTags})
+    body: JSON.stringify(editedUploadDetails())
   }).then(r=>r.json()).then(d => {
     if (d.ok) {
       document.getElementById('save-btn').disabled = true;
       document.getElementById('save-btn').textContent = '✓ Saved';
       setTimeout(()=>{document.getElementById('save-btn').textContent='Save Changes';},1500);
       _dirty = false;
-    }
+    } else alert(d.error);
   });
 }
 
-function regenDescription() {
-  const btn = event.target;
-  btn.disabled = true; btn.textContent = '⟳ Rewriting…';
+function regenDescription(btn) {
+  const label = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Refreshing…';
   fetch('/api/regenerate-description', {method:'POST'}).then(r=>r.json()).then(d => {
-    btn.disabled = false; btn.textContent = '✨ AI Rewrite';
+    btn.disabled = false; btn.textContent = label;
     if (d.ok) {
-      document.getElementById('edit-desc').value = d.description;
+      if (d.upload_id) showUploadDetails(d);
+      else document.getElementById('edit-desc').value = d.description;
       markDirty();
     } else alert('Error: '+d.error);
   });
@@ -1127,46 +1179,38 @@ function switchUploadMode(mode) {
 }
 
 function scheduleUpload() {
-  const dt = document.getElementById('schedule-datetime').value;
-  if (!dt) { alert('Please pick a date and time.'); return; }
-  // Convert local datetime to RFC 3339 (UTC) as YouTube requires
-  const publishAt = new Date(dt).toISOString();
-  const privacy   = document.getElementById('schedule-privacy').value;
-  const btn = document.getElementById('schedule-btn');
-  btn.disabled = true; btn.textContent = '⏳ Uploading…';
-  document.getElementById('upload-progress-wrap').style.display = 'block';
-  document.getElementById('upload-status').textContent = 'Uploading (will go public at scheduled time)…';
-  fetch('/api/upload', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({privacy, publish_at: publishAt})
-  }).then(r => r.json()).then(d => {
-    btn.disabled = false; btn.textContent = '📅 Schedule';
-    if (!d.ok) {
-      document.getElementById('upload-status').textContent = 'Error: '+d.error;
-      return;
-    }
-    pollStatus();
-  });
+  const datetime = document.getElementById('schedule-datetime').value;
+  if (!datetime) { alert('Pick a date and time.'); return; }
+  submitUpload('schedule-btn', 'public', new Date(datetime).toISOString());
 }
 
 function uploadToYouTube() {
-  const btn = document.getElementById('upload-btn');
-  const privacy = document.getElementById('upload-privacy').value;
-  btn.disabled = true;
-  document.getElementById('upload-progress-wrap').style.display = 'block';
-  document.getElementById('upload-status').textContent = 'Starting upload…';
-  fetch('/api/upload', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({privacy})
-  }).then(r=>r.json()).then(d => {
-    if (!d.ok) {
-      btn.disabled = false;
-      document.getElementById('upload-status').textContent = 'Error: '+d.error;
-      return;
-    }
+  submitUpload('upload-btn', document.getElementById('upload-privacy').value);
+}
+
+async function submitUpload(buttonId, privacy, publishAt = '') {
+  const button = document.getElementById(buttonId);
+  const status = document.getElementById('upload-status');
+  button.disabled = true;
+  document.getElementById('yt-url-wrap').style.display = 'none';
+  status.textContent = 'Starting upload...';
+  try {
+    const response = await fetch('/api/upload', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({
+        ...editedUploadDetails(), privacy, publish_at: publishAt,
+        made_for_kids: document.getElementById('upload-kids').checked,
+        contains_synthetic_media: document.getElementById('upload-synthetic').checked,
+      }),
+    });
+    const data = await response.json();
+    if (!data.ok) throw Error(data.error);
     pollStatus();
-  });
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // ══════════════════════════════════════════════════════════
@@ -1212,6 +1256,7 @@ function loadSettings() {
     document.getElementById('quick-voice').value = d.voice_id || 'en-US-AndrewNeural';
     document.getElementById('quick-privacy').value = d.privacy || 'public';
     document.getElementById('upload-privacy').value = d.privacy || 'public';
+    document.getElementById('auto-upload-privacy').value = d.privacy || 'public';
 
     // Render preset & device
     if (d.render_preset) document.getElementById('s-render-preset').value = d.render_preset;
