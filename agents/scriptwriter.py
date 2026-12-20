@@ -1,15 +1,17 @@
 """
 Script Writer Agent — uses shared Gemini client with model fallback chain.
 """
+import hashlib
 import json
 import re
+import config
 from agents.generation import generate
 
 
 def write_script(research: dict, video_type: str = "normal", duration_feedback: str = "") -> dict:
     """
     Generates a narrated script for a YouTube video or YouTube Short.
-    video_type: "normal" (6-8 min, 9 sections) | "shorts" (60-90 sec, 3 sections)
+    video_type: "normal" (6-8 min, 9 sections) | "shorts" (60-120 sec, 3 sections)
     Returns structured JSON with sections, each containing narration + image_query.
     """
     if video_type == "shorts":
@@ -336,11 +338,77 @@ Respond with ONLY a valid JSON object. No markdown fences:
     return script
 
 
+_LEGAL_SUFFIX_RE = re.compile(
+    r",?\s+(?:Incorporated|Corporation|Company|Holdings|Group|Limited|Corp\.?|Inc\.?|Ltd\.?|LLC|PLC|Co\.?|N\.V\.?|S\.A\.)\.?$",
+    re.IGNORECASE,
+)
+
+
+def _short_company_name(research: dict) -> str:
+    raw = (research.get("company_name") or "").strip()
+    if raw:
+        cleaned = _LEGAL_SUFFIX_RE.sub("", raw).strip(" ,.")
+        if cleaned:
+            return cleaned
+    return (research.get("ticker") or "").strip()
+
+
+def _select_shorts_frame(research: dict) -> tuple[str, str]:
+    seed = "-".join(
+        part for part in (
+            (research.get("ticker") or "").strip().upper(),
+            (research.get("quarter") or "").strip().upper(),
+            (research.get("fy") or "").strip().upper(),
+        )
+        if part
+    ) or (research.get("topic") or research.get("video_title") or "").strip()
+    digest = hashlib.sha256(seed.encode("utf-8")).digest()
+
+    is_earnings = "scorecard" in research or "price_trend" in research or bool(research.get("ticker"))
+    company = _short_company_name(research) if is_earnings else ""
+    if company:
+        intro_tpl = config.SHORTS_INTRO_TEMPLATES[digest[0] % len(config.SHORTS_INTRO_TEMPLATES)]
+        intro = intro_tpl.format(company=company).strip()
+    else:
+        intro = config.SHORTS_INTRO_FALLBACK.strip()
+
+    outro_tpl = config.SHORTS_OUTRO_TEMPLATES[digest[1] % len(config.SHORTS_OUTRO_TEMPLATES)]
+    outro = outro_tpl.format(channel_name=config.CHANNEL_NAME).strip()
+    return intro, outro
+
+
+def _apply_shorts_framing(script: dict, research: dict) -> dict:
+    intro, outro = _select_shorts_frame(research)
+    sections = script["sections"]
+
+    s1 = sections[0]["narration"].strip()
+    if not s1.lower().startswith(intro.lower()):
+        s1_clean = re.sub(r"^(?:welcome\b[^.!?]*[.!?]\s*)", "", s1, flags=re.IGNORECASE).strip()
+        s1_body = s1_clean or s1
+        sections[0]["narration"] = f"{intro} {s1_body}".strip()
+
+    s3 = sections[-1]["narration"].strip()
+    if not s3.lower().endswith(outro.lower()):
+        parts = [p.strip() for p in re.split(r"(?<=[.!?])\s+", s3) if p.strip()]
+        channel_l = config.CHANNEL_NAME.lower()
+        if len(parts) > 1 and channel_l in parts[-1].lower() and any(k in parts[-1].lower() for k in ("subscribe", "follow")):
+            parts.pop()
+        s3_body = " ".join(parts) if parts else s3
+        sections[-1]["narration"] = f"{s3_body} {outro}".strip()
+
+    return script
+
+
 def _write_shorts_script(research: dict, duration_feedback: str = "") -> dict:
     """
-    Generates a 60-90 second YouTube Shorts script (3 sections, vertical format).
+    Generates a 60-120 second YouTube Shorts script (3 sections, vertical format)
+    with deterministic humanized intro and outro framing.
     """
     key_points_str = "\n".join(f"  {i+1}. {p}" for i, p in enumerate(research.get("key_points", [])[:5]))
+    intro_text, outro_text = _select_shorts_frame(research)
+    frame_words = len(intro_text.split()) + len(outro_text.split())
+    min_secs = config.SHORTS_MIN_SECONDS
+    max_secs = config.SHORTS_MAX_SECONDS
 
     earnings_fact_section = ""
     if "scorecard" in research or "price_trend" in research:
@@ -352,12 +420,12 @@ VERIFIED FINANCIAL FACTS:
 - Earnings Call Transcript & Guidance: {json.dumps(research.get('earnings_call', {}))}
 
 RULES FOR FINANCIAL SHORTS:
-- Section 1 (Hook/Verdict): Open with whether the quarter was a BEAT or MISS (or MIXED), the immediate stock price reaction, and the core tension (e.g., why the stock moved that way).
+- Section 1 (Hook/Verdict): Start straight with whether the quarter was a BEAT or MISS (or MIXED), the immediate stock price reaction, and the core tension (e.g., why the stock moved that way). Do NOT write a welcome or greeting line; code adds the channel intro automatically.
 - Section 2 (The Numbers + Segment Breakdown): Report exact Revenue and EPS vs consensus, PLUS at least 2 company-specific segment / KPI / cash-flow / one-off numbers (e.g., Cloud growth, Search, CapEx, FCF, one-off charges, backlog) — NOT just top-line revenue and EPS!
-- Section 3 (Call Takeaway / Guidance / CTA): Deliver at least 1 specific earnings-call takeaway or quantitative guidance number, the key watch item, and a punchy Beat or Miss subscribe CTA.
+- Section 3 (Call Takeaway / Guidance / Watch Item): Deliver at least 1 specific earnings-call takeaway or quantitative guidance number and the key watch item. Do NOT write a subscribe/follow sign-off; code adds the channel outro automatically.
 """
 
-    prompt = f"""You are a viral YouTube Shorts scriptwriter for the finance channel 'Beat or Miss'. You write engaging 60-90 second vertical videos.
+    prompt = f"""You are a viral YouTube Shorts scriptwriter for the finance channel 'Beat or Miss'. You write engaging, human-sounding {min_secs}-{max_secs} second vertical videos.
 
 Video topic: {research.get("topic", "")}
 Title: {research.get("video_title", "")}
@@ -365,14 +433,14 @@ Hook question: {research.get("hook_question", "")}
 Key points:
 {key_points_str}
 {earnings_fact_section}
-Write a GRIPPING 60-90 second Shorts script. Rules:
-- Hooks in the FIRST 3 words — no slow intros
-- Short, punchy sentences. Every second counts.
-- Vertical video style: concrete verified numbers, zero fluff
-- End with a watch-item teaser or question that drives comments/subscribes
-- 3 sections ONLY: hook (10-15s), content (35-50s), cta (15-25s)
-- Target 150-190 words, adjusted for natural spoken delivery.
-- NEVER name the section in the title field — title is INTERNAL only, not shown on screen
+Write the core body of a crisp, conversational {min_secs}-{max_secs} second Shorts script. Rules:
+- A reusable intro and outro ({frame_words} words total) are added automatically in code. Do NOT include any welcome/greeting in section 1 or any subscribe/follow sign-off in section 3.
+- Sound like a sharp human host, never robotic or AI-written. Avoid cliches such as "dive in", "buckle up", "unpack", "let's break it down", "here's what you need to know", "without further ado", and "stay tuned".
+- Short, natural spoken sentences with contractions where natural. Every second counts.
+- Vertical video style: concrete verified numbers, zero fluff.
+- 3 sections ONLY: hook, content, cta.
+- Body-only target: 122-155 words across the 3 sections (plus {frame_words} auto-added intro/outro words).
+- NEVER name the section in the title field — title is INTERNAL only, not shown on screen.
 
 Respond with ONLY a valid JSON object. No markdown fences, no extra text:
 
@@ -385,52 +453,56 @@ Respond with ONLY a valid JSON object. No markdown fences, no extra text:
       "id": 1,
       "section_type": "hook",
       "title": "hook_internal",
-      "narration": "Open with the verdict and stock reaction, then the sharpest tension from the print. About 25-35 words.",
+      "narration": "Verdict, stock reaction, and sharpest tension from the print. No greeting or welcome line. About 22-30 words.",
       "image_query": "financial stock chart reaction dark background",
       "image_query_2": "trading desk monitors stock price move",
       "image_query_3": "corporate glass building dusk",
       "image_query_4": "stock ticker screen close up",
       "bullet_points": [],
       "caption_text": "",
-      "duration_seconds": 12
+      "duration_seconds": 24
     }},
     {{
       "id": 2,
       "section_type": "content",
       "title": "content_internal",
-      "narration": "Exact revenue & EPS vs consensus, followed by segment breakdowns, margins, CapEx/FCF, or one-off drivers. About 80-105 words.",
+      "narration": "Exact revenue & EPS vs consensus, followed by segment breakdowns, margins, CapEx/FCF, or one-off drivers. About 75-90 words.",
       "image_query": "data center server aisle glowing lights",
       "image_query_2": "financial earnings spreadsheet metrics",
       "image_query_3": "high tech semiconductor hardware",
       "image_query_4": "corporate revenue breakdown chart",
       "bullet_points": [],
       "caption_text": "",
-      "duration_seconds": 35
+      "duration_seconds": 45
     }},
     {{
       "id": 3,
       "section_type": "cta",
       "title": "cta_internal",
-      "narration": "Deliver the key earnings call takeaway or guidance number and what to watch next, then CTA to subscribe to Beat or Miss. About 35-50 words.",
+      "narration": "Key earnings call takeaway or guidance number and what to watch next. No subscribe or follow CTA. About 25-35 words.",
       "image_query": "executive conference call boardroom",
       "image_query_2": "financial district night skyline",
       "image_query_3": "market analyst reviewing earnings call notes",
       "image_query_4": "minimalist dark finance background",
       "bullet_points": [],
       "caption_text": "",
-      "duration_seconds": 10
+      "duration_seconds": 26
     }}
   ]
 }}
 
 IMPORTANT:
-- Total narration should fit 60-90 seconds at a natural pace.
-- Each section narration must be complete, broadcast-ready sentences
-- image_query and image_query_2/3/4 must all be DIFFERENT specific Pexels visual search strings
-- title fields are INTERNAL labels only — they are never shown on screen"""
+- Total narration including the auto-added {frame_words}-word intro/outro should fit {min_secs}-{max_secs} seconds at a natural pace.
+- Each section narration must be complete, broadcast-ready sentences.
+- image_query and image_query_2/3/4 must all be DIFFERENT specific Pexels visual search strings.
+- title fields are INTERNAL labels only — they are never shown on screen."""
 
     print("   → Writing Shorts script...")
-    raw = generate(prompt + (f"\nDuration correction: {duration_feedback}" if duration_feedback else ""))
+    feedback_note = (
+        f"\nDuration correction (the fixed {frame_words}-word intro/outro stay attached; adjust only the 3 body sections): {duration_feedback}"
+        if duration_feedback else ""
+    )
+    raw = generate(prompt + feedback_note)
     raw = re.sub(r"^```(?:json)?", "", raw).strip()
     raw = re.sub(r"```$", "", raw).strip()
 
@@ -442,6 +514,8 @@ IMPORTANT:
 
     if len(script.get("sections", [])) != 3 or any(not s.get("narration", "").strip() for s in script["sections"]):
         raise ValueError("Shorts script must contain three narrated sections.")
+
+    _apply_shorts_framing(script, research)
 
     # Tag it so the video creator knows
     script["video_type"] = "shorts"

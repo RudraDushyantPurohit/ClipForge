@@ -26,7 +26,7 @@ ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY", "")  # optional
 CHANNEL_DESCRIPTION = """
 A finance channel that turns earnings season into plain-English insight.
 Each video breaks down a company's quarterly earnings report and earnings call — revenue, EPS vs expectations,
-margins, guidance, and the 2-3 takeaways that actually matter — as 60-90 second Shorts and deeper 6-8 minute analyses.
+margins, guidance, and the 2-3 takeaways that actually matter — as 60-120 second Shorts and deeper 6-8 minute analyses.
 No hype, no stock picks, no price targets: just what the company reported and what it means, verified against the numbers.
 Target audience: retail investors and curious professionals who want the signal from earnings without reading the 10-Q.
 """
@@ -79,7 +79,20 @@ GOOGLE_CONNECTION = os.getenv("GOOGLE_CONNECTION", "agy")  # agy, gemini_api
 OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-2.6-sunburst")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 SHORTS_MIN_SECONDS = int(os.getenv("SHORTS_MIN_SECONDS", "60"))
-SHORTS_MAX_SECONDS = int(os.getenv("SHORTS_MAX_SECONDS", "90"))
+SHORTS_MAX_SECONDS = int(os.getenv("SHORTS_MAX_SECONDS", "120"))
+SHORTS_INTRO_TEMPLATES = (
+    "Welcome in to today's earnings summary! Let's see if {company} beat or missed, and how the market reacted to the call.",
+    "Welcome in to today's earnings summary. Did {company} beat or miss, and how did the market take the call?",
+    "Welcome to today's earnings summary! Did {company} beat expectations, miss the mark, and how did the market react?",
+)
+SHORTS_INTRO_FALLBACK = (
+    "Welcome in to today's earnings summary! Let's see what moved the numbers and how the market reacted."
+)
+SHORTS_OUTRO_TEMPLATES = (
+    "That's the print. Beat or miss in your book? Tell us below and subscribe to {channel_name}.",
+    "So, beat or miss in your book? Drop your take below, and follow {channel_name} for the next call.",
+    "Where do you land on this one, beat or miss? Comment below, and subscribe to {channel_name}.",
+)
 
 # ─────────────────────────────────────────
 #  Video Dimensions
