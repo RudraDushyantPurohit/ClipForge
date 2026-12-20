@@ -64,11 +64,12 @@ python pipeline.py --shorts --topic "ORCL Q2 FY2027" --no-review --device auto
 Use a ticker, quarter, and fiscal year with a released earnings report.
 The earnings workflow requires a matching SEC release and call evidence.
 Review the generated sources and figures before publication.
-The default Shorts duration is 60 to 90 seconds.
+The default Shorts duration is 60 to 120 seconds.
+Fresh Shorts scripts add rotating intro and outro templates from `config.py` while keeping the 3-card layout.
 
 The run writes output to `output/orcl-q2-fy2027/` and images to `assets/orcl-q2-fy2027/`.
 `--no-review` stops after rendering. Remove it to open the review dashboard and enable an optional upload.
-Run `python gui.py` for the graphical interface at `http://localhost:7842`.
+Run `python gui.py` for the graphical interface at `http://localhost:7070`.
 
 ## Reuse generated work
 

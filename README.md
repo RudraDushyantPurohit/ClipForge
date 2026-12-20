@@ -32,6 +32,7 @@ python pipeline.py --shorts --topic "ORCL Q2 FY2027" --no-review --device auto
 Without that option, the pipeline opens a review dashboard before an optional upload.
 Use `--auto-upload youtube` to upload a Short after rendering. Unattended uploads default to public.
 Set `YOUTUBE_UPLOAD_PROVIDER=buffer` to publish through a connected Buffer YouTube channel.
+Run `python pipeline.py --shorts --topic "ORCL Q2 FY2027" --auto-upload youtube --upload-privacy private --device auto` for a private test upload.
 Studio starts with `python gui.py` at `http://localhost:7070` and offers the same per-run upload choice.
 See [YouTube authorization and upload options](SETUP.md#youtube-authorization) for setup and existing MP4 uploads.
 
@@ -51,7 +52,7 @@ Set `LLM_MODEL` to an available Codex model ID, or use `--model` for one run.
 | `RESEARCH_MODEL`, `SCRIPT_MODEL`, `IMAGE_MODEL` | Stage model ID, or empty to inherit a suitable default |
 | `GOOGLE_CONNECTION` | `agy` or `gemini_api` for a Google stage override |
 | `OPENAI_IMAGE_MODEL` | OpenAI Image API model. Default `gpt-image-2.6-sunburst` |
-| `SHORTS_MIN_SECONDS`, `SHORTS_MAX_SECONDS` | Narration duration bounds. Defaults `60` and `90` |
+| `SHORTS_MIN_SECONDS`, `SHORTS_MAX_SECONDS` | Narration duration bounds. Defaults `60` and `120` |
 
 The `.env.example` file documents the full set of environment options.
 An explicit CLI option overrides the matching environment or saved setting for that run.
@@ -94,7 +95,9 @@ Available model IDs depend on the selected account and provider.
 
 For recognized earnings topics, the researcher requires a matching SEC release and call evidence.
 These checks do not verify every generated claim. Review figures and sources before publishing.
-Shorts target 60 to 90 seconds. The pipeline measures narration and tries one rewrite if needed.
+Shorts target 60 to 120 seconds. The pipeline measures narration and tries one rewrite if needed.
+Fresh Shorts scripts add rotating intro and outro templates from `config.py` (`SHORTS_INTRO_TEMPLATES`, `SHORTS_INTRO_FALLBACK`, and `SHORTS_OUTRO_TEMPLATES`) while keeping the 3-card layout.
+Do not pass `--skip-ai` or `--resume` when regenerating a Short to pick up updated intro and outro templates.
 
 For `ORCL Q2 FY2027`, the run tag is `orcl-q2-fy2027`.
 The main artifacts are in `output/orcl-q2-fy2027/` and `assets/orcl-q2-fy2027/`.
