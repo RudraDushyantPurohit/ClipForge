@@ -8,6 +8,7 @@ Run:  python pipeline.py --shorts --topic "PEP Q3 2026"
 import os
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(__file__))
@@ -25,7 +26,10 @@ from video.narrator      import generate_narration
 from video.stock         import download_images
 from video.creator       import create_video
 from review.app          import start_review_server
-from uploader.youtube    import upload_to_youtube
+from agents.publish_metadata import prepare_youtube_metadata, market_expired
+from publishing import publish_youtube, require_youtube_setup, upload_request, validate_short
+from uploader.router import UploadRejected
+from uploader.youtube import PRIVACY_CHOICES
 
 
 def banner(text: str):
@@ -60,12 +64,85 @@ def _parse_args():
     ap.add_argument("--from-step", default="",
                     choices=["research", "script", "visuals", "narration", "video", "review", "1", "2", "3", "4", "5", "6"],
                     help="Resume pipeline directly from step: 1 (research), 2 (script), 3 (visuals), 4 (narration), 5 (video), 6 (review)")
-    ap.add_argument("--no-review", action="store_true",
-                    help="Skip browser review dashboard and stop immediately after video render")
+    publish_mode = ap.add_mutually_exclusive_group()
+    publish_mode.add_argument("--no-review", action="store_true",
+                              help="Stop after rendering without review or upload")
+    publish_mode.add_argument("--auto-upload", choices=["youtube"],
+                              help="Upload this Short after rendering without opening review")
+    ap.add_argument("--upload-existing", type=Path, metavar="MP4",
+                    help="Use an existing Short with script.json and research.json beside it")
+    ap.add_argument("--upload-privacy", choices=PRIVACY_CHOICES,
+                    help=f"YouTube visibility. Defaults to {config.VIDEO_PRIVACY}")
+    ap.add_argument("--upload-thumbnail", type=Path, metavar="IMAGE", help="Optional YouTube cover image")
+    ap.add_argument("--upload-metadata", type=Path, metavar="JSON",
+                    help="Override generated YouTube title, description, or tags from a JSON object")
+    ap.add_argument("--made-for-kids", action="store_true", help="Declare this video made for kids")
+    ap.add_argument("--synthetic-media", action="store_true", help="Disclose realistic altered or synthetic content")
     ap.add_argument("--device", default="",
                     choices=["", "auto", "gpu", "cpu"],
                     help="Render device toggle: auto (GPU if available), gpu (NVENC/CUDA), or cpu (libx264)")
-    return ap.parse_args()
+    args = ap.parse_args()
+    if (args.auto_upload or args.upload_existing) and not args.shorts:
+        ap.error("--auto-upload and --upload-existing require --shorts")
+    if args.upload_existing and args.no_review:
+        ap.error("--upload-existing opens review unless --auto-upload youtube is set")
+    return args
+
+
+def _publish_video(video_path, script, research, args):
+    override = {}
+    if args.upload_metadata:
+        override = json.loads(args.upload_metadata.read_text(encoding="utf-8-sig"))
+        if not isinstance(override, dict) or set(override) - {"title", "description", "tags"}:
+            raise UploadRejected("Upload metadata JSON can contain title, description, and tags.")
+
+    def prepare():
+        if args.shorts:
+            fields = asdict(prepare_youtube_metadata(script, research))
+        else:
+            tags = script.get("tags", [])
+            description = (script.get("description", "") + "\n\nSubscribe for new explainers every week!\n\n"
+                           + " ".join(f"#{tag.replace(' ', '')}" for tag in tags))
+            fields = {"title": script["title"], "description": description, "tags": tags}
+        return {**fields, **override,
+                "privacy": args.upload_privacy or config.VIDEO_PRIVACY,
+                "made_for_kids": args.made_for_kids, "contains_synthetic_media": args.synthetic_media}
+
+    fields = prepare()
+    data = {"research": research, "script": script, "upload": fields, "video_path": video_path,
+            "is_short": args.shorts, "thumbnail_path": args.upload_thumbnail}
+    review_file = Path(video_path).parent / "review_data.json"
+
+    def save_review():
+        saved = {k: v for k, v in data.items() if k not in ("video_path", "thumbnail_path")}
+        review_file.write_text(json.dumps(saved, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    save_review()
+    if fields.get("warning"):
+        print(fields["warning"])
+    if args.auto_upload:
+        if market_expired(fields.get("market_published_at")):
+            raise UploadRejected("The market coverage expired while preparing the upload. Run the upload again.")
+        confirmed = upload_request(video_path, fields, is_short=True, thumbnail_path=args.upload_thumbnail)
+    else:
+        confirmed = start_review_server(data, prepare if args.shorts else None)
+        if confirmed is None:
+            print("Review rejected. Video kept locally.")
+            return
+        data["upload"].update({key: getattr(confirmed, key) for key in
+                              ("title", "description", "tags", "privacy", "made_for_kids", "contains_synthetic_media")})
+        save_review()
+
+    print(f"Sending to YouTube via {config.YOUTUBE_UPLOAD_PROVIDER} with {confirmed.privacy} visibility.")
+    result = publish_youtube(confirmed, lambda percent: print(f"Upload progress: {percent}%"))
+    if result.status == "submitted":
+        print(result.message)
+        return
+    if result.status != "uploaded":
+        raise UploadRejected(result.message)
+    print(f"YouTube upload: {result.url} ({result.privacy or 'visibility unconfirmed'})")
+    if result.message:
+        print(result.message)
 
 
 def _resolve_run_tag(topic: str, args) -> str:
@@ -113,6 +190,18 @@ def run():
         value = getattr(args, name)
         if value is not None:
             setattr(config, {"provider": "LLM_PROVIDER", "connection": "LLM_CONNECTION", "model": "LLM_MODEL"}.get(name, name.upper()), value)
+
+    if args.auto_upload:
+        require_youtube_setup()
+    if args.upload_existing:
+        video_path = args.upload_existing.resolve()
+        if not video_path.is_file() or video_path.suffix.lower() != ".mp4":
+            raise UploadRejected("Choose an existing Short in MP4 format.")
+        validate_short(video_path)
+        script = json.loads(video_path.with_name("script.json").read_text(encoding="utf-8-sig"))
+        research = json.loads(video_path.with_name("research.json").read_text(encoding="utf-8-sig"))
+        _publish_video(str(video_path), script, research, args)
+        return
     
     # ── Resolve segregation directories ───────────────────────
     topic_text = args.topic or (f"{args.ticker} {args.quarter} {args.fy}" if args.ticker else "")
@@ -279,40 +368,20 @@ def run():
         )
     video_path = os.path.abspath(video_path)
     if args.shorts:
-        from moviepy.editor import VideoFileClip
-        with VideoFileClip(video_path) as rendered:
-            rendered_duration = rendered.duration
-        if not config.SHORTS_MIN_SECONDS <= rendered_duration <= config.SHORTS_MAX_SECONDS:
-            raise ValueError(f"Rendered Short is {rendered_duration:.1f}s; expected {config.SHORTS_MIN_SECONDS}–{config.SHORTS_MAX_SECONDS}s.")
+        validate_short(video_path)
 
     # ── 6. Review ─────────────────────────────────────────────
-    banner("6 / 6  ·  Human review  [Flask dashboard]")
     if args.no_review:
         print(f"\n  [OK] Final video generated at: {video_path}")
         print("  → Skipping review dashboard (--no-review set). Pipeline complete!\n")
         return
 
-    print("\n  → Opening review dashboard in your browser…")
-    review_data = {
-        "research":   research,
-        "script":     script,
-        "video_path": video_path,
-    }
-    with open(f"{run_output_dir}/review_data.json", "w", encoding="utf-8") as f:
-        json.dump({k: v for k, v in review_data.items() if k != "video_path"},
-                  f, indent=2)
-
-    approved = start_review_server(review_data)
-
-    # ── Upload or stop ────────────────────────────────────────
-    if approved:
-        banner("🚀  Uploading to YouTube")
-        url = upload_to_youtube(script, video_path)
-        print(f"\n  🎉  Video live: {url}\n")
-    else:
-        print("\n  ❌  Rejected — pipeline stopped.")
-        print(f"      Tip: edit {script_file} and re-run just the video step.\n")
+    banner("6 / 6  ·  YouTube upload" if args.auto_upload else "6 / 6  ·  Human review")
+    _publish_video(video_path, script, research, args)
 
 
 if __name__ == "__main__":
-    run()
+    try:
+        run()
+    except UploadRejected as error:
+        sys.exit(str(error))

@@ -11,6 +11,7 @@ import datetime as dt
 import html
 import re
 import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 import requests
@@ -228,6 +229,29 @@ def _search_google_news_rss(query: str, max_results: int = 8) -> list[dict]:
         return items
     except Exception:
         return []
+
+
+MARKET_NEWS_MAX_AGE = dt.timedelta(hours=48)
+
+
+def fetch_market_coverage(topic: str, now: dt.datetime) -> list[dict]:
+    """Return recent, dated market coverage for the clip topic."""
+    query = f"{topic[:120]} industry stock market outlook"
+    for search in (_search_bing_news_rss, _search_google_news_rss):
+        stories = {}
+        for item in search(query, max_results=8):
+            try:
+                published = parsedate_to_datetime(item["pub_date"])
+            except (ValueError, TypeError, OverflowError):
+                continue
+            source = item["url"]
+            if (published.tzinfo is not None and now - MARKET_NEWS_MAX_AGE <= published <= now
+                    and source.startswith("https://") and item["title"]):
+                stories[source] = {"headline": item["title"], "url": source,
+                                   "published_at": published.astimezone(dt.timezone.utc).isoformat()}
+        if stories:
+            return list(stories.values())
+    return []
 
 
 def _score_transcript_candidate(item: dict, ticker: str, quarter: str) -> int:

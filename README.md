@@ -30,7 +30,10 @@ python pipeline.py --shorts --topic "ORCL Q2 FY2027" --no-review --device auto
 
 `--no-review` stops after rendering. It does not upload the video.
 Without that option, the pipeline opens a review dashboard before an optional upload.
-The GUI starts with `python gui.py` at `http://localhost:7842`.
+Use `--auto-upload youtube` to upload a Short after rendering. Unattended uploads default to public.
+Set `YOUTUBE_UPLOAD_PROVIDER=buffer` to publish through a connected Buffer YouTube channel.
+Studio starts with `python gui.py` at `http://localhost:7070` and offers the same per-run upload choice.
+See [YouTube authorization and upload options](SETUP.md#youtube-authorization) for setup and existing MP4 uploads.
 
 ## Providers and models
 
