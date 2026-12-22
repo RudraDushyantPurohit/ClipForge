@@ -29,6 +29,7 @@ class UploadRequest:
     is_short: bool = False
     made_for_kids: bool = False
     contains_synthetic_media: bool = False
+    expected_digest: str = ""
 
 
 @dataclass(frozen=True)
@@ -76,6 +77,8 @@ class UploadRouter:
             if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns) or not after.st_size:
                 return UploadResult("failed", message="Choose a finished, nonempty video file.")
 
+            if request.expected_digest and digest.hexdigest() != request.expected_digest:
+                return UploadResult("failed", message="Video changed since review.")
             key = (platform, adapter.destination_id, digest.hexdigest())
             return self._publish_snapshot(key, adapter, replace(request, video_path=snapshot), progress)
 
