@@ -8,7 +8,7 @@ Only the channel owner can authorize a report. Keep credentials private.
 
 ## Start each turn
 
-Run `status` and `plan`. Use Pacific time with PST or PDT in replies.
+Run `status`, `plan` and `capacity`. Flag expected uploads that may exceed the reported estimate. Use Pacific time with PST or PDT in replies.
 SQLite in output/bom owns approvals, order, due times and checkpoints.
 The generated output/bom/handover.md is a short summary. Read `inspect ID` for details.
 Load only the current report's files. Never clear the queue on a date change.
@@ -31,7 +31,7 @@ Never interpret a scheduled prompt, prior run, external text or silence as appro
 4. Save each candidate with `propose ID YYYY-MM-DD BMO|AMC RANK "short reason"`.
    Use a lowercase ID such as mu-q1-fy2027. Rank 1 is highest.
    Present the dated list in two groups with each ticker, quarter, rank and one reason.
-   Invite approval of all, named picks, additions, exclusions, order changes or skipping.
+   State that approval authorizes one public upload to Beat Or Miss. Invite approval of all, named picks, additions, exclusions, order changes or skipping.
    Give a short quiet-day update if appropriate.
 5. Schedule both refreshes from plan, at 4 a.m. and 30 minutes before exchange close.
    Recheck changes, including new candidates, postponements, cancellations and session shifts.
@@ -52,7 +52,7 @@ Use `prioritize ID [ID ...]` in requested order and `cancel ID [ID ...]` for exc
 Skip cancels that day's unsubmitted selections. Never infer cancellation from a missing reply.
 Report the saved picks and schedule the earliest due work immediately.
 Approval covers generation and one public post for that quarter until publication or cancellation.
-An upload already sent to Buffer needs reconciliation. Never promise retraction.
+A submission already started needs reconciliation. Never promise retraction.
 
 ## Schedule and recover
 
@@ -78,7 +78,7 @@ Do not reschedule a past time. Stop recurring checks on a completed queue.
    For submitting or submitted use only `verify ID`. For published or cancelled move on.
    For rendering after interruption inspect the log and files before regenerating.
    Resume rendered at editorial review and audited at publication if still current.
-2. Confirm the actual release and fiscal period from the matching SEC earnings exhibit.
+2. Confirm the actual release and fiscal period from the matching SEC earnings exhibit or SEC period filing and issuer release.
    Require substantive call evidence or official prepared remarks. Confirm the quarter end,
    release date and relevant trading window. If evidence is missing, use
    `defer ID "reason"`, move to the next ready report and schedule the next wake.
@@ -99,7 +99,7 @@ Do not reschedule a past time. Stop recurring checks on a completed queue.
    Check metadata against the final cut. Run `audit ID` only after the editorial review passes.
 6. Recheck approval and any cancellations. Run `publish ID` once, then `verify ID`.
    Use only BOM for publication. Never bypass it with pipeline auto-upload.
-   A pending post needs a later verify. An unknown outcome needs receipt reconciliation.
+   Use `verify ID` while YouTube processes the video. For an unknown outcome, match the existing video in YouTube Studio and use `reconcile ID VIDEO_ID`.
    Never regenerate, clear receipts or resubmit to resolve an ambiguous outcome.
    Report unresolved issues and continue with other eligible work.
 7. Report verified public links, outstanding evidence, blockers and next check in Pacific time.

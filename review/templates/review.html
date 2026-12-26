@@ -333,8 +333,7 @@
 <script>
 function showMetadata(data) {
   const fields = data.upload;
-  document.getElementById('channel').textContent = data.channel_id ? `${data.provider === 'buffer' ? 'Buffer' : 'YouTube'} channel: ${data.channel_id}` : 'Configure a channel to upload.';
-  if (data.provider === 'buffer') document.getElementById('channel').textContent += ' | Keyword tags stay local. Hashtags in the description are published.';
+  document.getElementById('channel').textContent = data.channel_id ? `YouTube channel: ${data.channel_id}` : 'Configure a channel to upload.';
   document.getElementById('metadata-status').textContent = fields.warning ||
     (fields.market_published_at ? `Market coverage dated ${new Date(fields.market_published_at).toLocaleString()}` : '');
   document.getElementById('vid-title').value = fields.title;

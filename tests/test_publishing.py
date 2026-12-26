@@ -15,7 +15,7 @@ from agents.earnings_data import fetch_market_coverage
 from agents.publish_metadata import PublicationDraft, prepare_youtube_metadata
 from review import app as review
 from uploader.router import UploadRejected, UploadRequest, UploadResult, UploadRouter, UploadUncertain
-from uploader.youtube import YouTubeUploader, validate_metadata
+from uploader.youtube import YouTubeUploader, validate_metadata, video_id_from_url
 
 
 class UploadRouterTests(unittest.TestCase):
@@ -75,6 +75,21 @@ class UploadRouterTests(unittest.TestCase):
 
 
 class YouTubeAdapterTests(unittest.TestCase):
+    def test_legacy_links_require_real_youtube_urls(self):
+        self.assertEqual(video_id_from_url("https://youtu.be/abcdefghijk"), "abcdefghijk")
+        self.assertEqual(video_id_from_url("https://www.youtube.com/shorts/abcdefghijk"), "abcdefghijk")
+        for url in ("https://youtube.com.example/shorts/abcdefghijk",
+                    "https://www.youtube.com/feed/abcdefghijk",
+                    "https://www.youtube.com/watch?v=legacy-post-id"):
+            self.assertEqual(video_id_from_url(url), "")
+
+    def test_video_verification_filters_other_channels(self):
+        adapter = YouTubeUploader("target-id", "client.json", "token.json")
+        with patch.object(adapter, "_service") as service:
+            service.return_value.videos.return_value.list.return_value.execute.return_value = {
+                "items": [{"id": "abcdefghijk", "snippet": {"channelId": "another-channel"}}]}
+            self.assertEqual(adapter.videos(["abcdefghijk"]), {})
+
     @patch("uploader.youtube.build")
     def test_wrong_channel_fails_before_upload(self, build):
         service = build.return_value
@@ -90,7 +105,7 @@ class YouTubeAdapterTests(unittest.TestCase):
         service = Mock()
         insert = service.videos.return_value.insert
         date = (datetime.now(timezone.utc) + timedelta(days=1)).isoformat()
-        insert.return_value.next_chunk.return_value = (None, {"id": "id", "status": {"privacyStatus": "private", "publishAt": date}})
+        insert.return_value.next_chunk.return_value = (None, {"id": "abcdefghijk", "status": {"privacyStatus": "private", "publishAt": date}})
         request = UploadRequest(Path("short.mp4"), "Title", "Description", privacy="public", publish_at=date,
                                 contains_synthetic_media=True)
         with patch.object(adapter, "_service", return_value=service):

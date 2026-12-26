@@ -4,6 +4,7 @@ import hashlib
 import os
 import sqlite3
 import tempfile
+import time
 from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -11,6 +12,10 @@ from pathlib import Path
 
 class UploadRejected(ValueError):
     """The adapter knows the video was not created."""
+
+    def __init__(self, message, reason=""):
+        super().__init__(message)
+        self.reason = reason
 
 
 class UploadUncertain(RuntimeError):
@@ -39,7 +44,23 @@ class UploadResult:
     url: str = ""
     privacy: str = ""
     message: str = ""
-    provider_id: str = ""
+    reason: str = ""
+
+
+def ensure_receipts(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS uploads (
+        platform TEXT, destination TEXT, digest TEXT,
+        status TEXT, video_id TEXT DEFAULT '', url TEXT DEFAULT '',
+        privacy TEXT DEFAULT '', message TEXT DEFAULT '', accepted_at INTEGER,
+        PRIMARY KEY (platform, destination, digest))""")
+    if "accepted_at" not in {row[1] for row in db.execute("PRAGMA table_info(uploads)")}:
+        raise UploadRejected("Migrate existing upload receipts before using YouTube publication.")
+
+
+def read_receipt(db, key):
+    row = db.execute("""SELECT status, video_id, url, privacy, message FROM uploads
+        WHERE platform=? AND destination=? AND digest=?""", key).fetchone()
+    return UploadResult(*row) if row else None
 
 
 class UploadRouter:
@@ -86,44 +107,34 @@ class UploadRouter:
         self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.receipt_path)) as db:
             with db:
-                db.execute("""CREATE TABLE IF NOT EXISTS uploads (
-                    platform TEXT, destination TEXT, digest TEXT,
-                    status TEXT, video_id TEXT DEFAULT '', url TEXT DEFAULT '',
-                    privacy TEXT DEFAULT '', message TEXT DEFAULT '',
-                    PRIMARY KEY (platform, destination, digest))""")
-                columns = {row[1] for row in db.execute("PRAGMA table_info(uploads)")}
-                if "provider_id" not in columns:
-                    db.execute("ALTER TABLE uploads ADD COLUMN provider_id TEXT DEFAULT ''")
+                try:
+                    ensure_receipts(db)
+                except UploadRejected as error:
+                    return UploadResult("failed", message=str(error))
                 claim = db.execute("""INSERT OR IGNORE INTO uploads
                     (platform, destination, digest, status) VALUES (?, ?, ?, 'in_progress')""", key)
                 if not claim.rowcount:
-                    saved = db.execute("""SELECT status, video_id, url, privacy, message, provider_id FROM uploads
-                        WHERE platform = ? AND destination = ? AND digest = ?""", key).fetchone()
-                    if saved[0] == "in_progress":
+                    saved = read_receipt(db, key)
+                    if saved.status == "in_progress":
                         return UploadResult("in_progress", message=(
-                            "An upload was already started. If it was interrupted, check the destination before retrying."
+                            "An upload was already started. Check YouTube Studio before retrying."
                         ))
-                    previous = UploadResult(*saved)
-                    if previous.status == "submitted" and previous.provider_id and hasattr(adapter, "refresh_result"):
-                        previous = adapter.refresh_result(previous)
-                        db.execute("""UPDATE uploads SET status = ?, video_id = ?, url = ?, privacy = ?, message = ?
-                            WHERE platform = ? AND destination = ? AND digest = ?""",
-                            (previous.status, previous.video_id, previous.url, previous.privacy, previous.message, *key))
-                    return previous
+                    return saved
 
             try:
                 result = adapter.upload(request, on_progress=progress)
             except UploadRejected as error:
                 with db:
                     db.execute("DELETE FROM uploads WHERE platform = ? AND destination = ? AND digest = ?", key)
-                return UploadResult("failed", message=str(error))
+                return UploadResult("failed", message=str(error), reason=error.reason)
             except UploadUncertain as error:
                 result = UploadResult("uncertain", message=str(error))
 
             with db:
-                db.execute("""UPDATE uploads SET status = ?, video_id = ?, url = ?, privacy = ?, message = ?, provider_id = ?
-                    WHERE platform = ? AND destination = ? AND digest = ?""",
-                    (result.status, result.video_id, result.url, result.privacy, result.message, result.provider_id, *key))
+                db.execute("""UPDATE uploads SET status=?, video_id=?, url=?, privacy=?, message=?, accepted_at=?
+                    WHERE platform=? AND destination=? AND digest=?""",
+                           (result.status, result.video_id, result.url, result.privacy, result.message,
+                            int(time.time()) if result.video_id else None, *key))
             if result.video_id and request.thumbnail_path and hasattr(adapter, "set_thumbnail"):
                 try:
                     adapter.set_thumbnail(request, result.video_id)
@@ -132,4 +143,6 @@ class UploadRouter:
                     with db:
                         db.execute("UPDATE uploads SET message = ? WHERE platform = ? AND destination = ? AND digest = ?",
                                    (result.message, *key))
+            if result.video_id and progress:
+                progress(100)
             return result

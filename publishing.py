@@ -5,7 +5,6 @@ from pathlib import Path
 import config
 from uploader.router import UploadRejected, UploadRequest, UploadRouter
 from uploader.youtube import PRIVACY_CHOICES, YouTubeUploader, scheduled_time, validate_metadata
-from uploader.buffer import BufferUploader
 
 
 def youtube_uploader():
@@ -14,12 +13,6 @@ def youtube_uploader():
 
 
 def require_youtube_setup():
-    if config.YOUTUBE_UPLOAD_PROVIDER == "buffer":
-        if not config.BUFFER_API_KEY or not config.BUFFER_CHANNEL_ID:
-            raise UploadRejected("Set BUFFER_API_KEY and BUFFER_CHANNEL_ID. See SETUP.md.")
-        return
-    if config.YOUTUBE_UPLOAD_PROVIDER != "google":
-        raise UploadRejected("Set YOUTUBE_UPLOAD_PROVIDER to buffer or google.")
     if not config.YOUTUBE_CHANNEL_ID or not Path(config.YOUTUBE_TOKEN_FILE).is_file():
         raise UploadRejected("Set YOUTUBE_CHANNEL_ID and run python -m uploader.youtube authorize. See SETUP.md.")
 
@@ -42,8 +35,6 @@ def upload_request(video_path, fields, *, is_short=False, thumbnail_path=None):
         raise UploadRejected("Choose private, unlisted, or public visibility.")
     publish_at = fields.get("publish_at", "")
     if publish_at:
-        if config.YOUTUBE_UPLOAD_PROVIDER == "buffer":
-            raise UploadRejected("Scheduling through Buffer is not available yet.")
         if privacy != "public":
             raise UploadRejected("Choose public visibility for scheduled YouTube uploads.")
         publish_at = scheduled_time(publish_at)
@@ -55,15 +46,13 @@ def upload_request(video_path, fields, *, is_short=False, thumbnail_path=None):
                          Path(thumbnail_path) if thumbnail_path else None, is_short, made_for_kids, synthetic)
 
 
+def youtube_router(adapter, output=None):
+    folder = Path(config.OUTPUT_DIR) if output is None else output
+    return UploadRouter({"youtube": adapter}, folder / "uploads.sqlite3")
+
+
 def publish_youtube(request, on_progress=None):
     require_youtube_setup()
-    if config.YOUTUBE_UPLOAD_PROVIDER == "buffer":
-        adapter = BufferUploader(config.BUFFER_API_KEY, config.BUFFER_CHANNEL_ID, config.VIDEO_CATEGORY_ID)
-        adapter.validate_channel()
-        if config.YOUTUBE_CHANNEL_ID and config.YOUTUBE_CHANNEL_ID != adapter.destination_id:
-            raise UploadRejected("The Buffer channel does not match YOUTUBE_CHANNEL_ID.")
-    else:
-        adapter = youtube_uploader()
-    router = UploadRouter({"youtube": adapter}, Path(config.OUTPUT_DIR) / "uploads.sqlite3")
+    router = youtube_router(youtube_uploader())
     callback = (lambda platform, percent: on_progress(percent)) if on_progress else None
     return router.publish({"youtube": request}, callback)["youtube"]

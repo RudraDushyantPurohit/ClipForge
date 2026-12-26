@@ -1,11 +1,14 @@
 """Reusable YouTube Data API adapter for one OAuth-authorized channel."""
 
 import argparse
+import json
+import re
 import mimetypes
 import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
@@ -25,6 +28,47 @@ SCOPES = (
 )
 PRIVACY_CHOICES = ("private", "unlisted", "public")
 TRANSPORT_ERRORS = (GoogleAuthError, HttpLib2Error, OSError)
+
+
+VIDEO_ID = re.compile(r"[A-Za-z0-9_-]{11}")
+GOOGLE_REASONS = {
+    "quotaExceeded", "dailyLimitExceeded", "uploadLimitExceeded", "rateLimitExceeded",
+    "userRateLimitExceeded", "authError", "forbidden", "insufficientPermissions",
+    "invalidTitle", "invalidDescription", "invalidTags", "invalidCategoryId",
+    "invalidPublishAt", "invalidVideoMetadata", "backendError",
+}
+
+
+def video_id_from_url(url):
+    parsed = urlparse(url or "")
+    parts = parsed.path.strip("/").split("/")
+    if parsed.scheme != "https":
+        return ""
+    if parsed.netloc in ("youtube.com", "www.youtube.com", "m.youtube.com"):
+        if parsed.path == "/watch":
+            value = parse_qs(parsed.query).get("v", [""])[0]
+        elif len(parts) == 2 and parts[0] in ("shorts", "live"):
+            value = parts[1]
+        else:
+            return ""
+    elif parsed.netloc == "youtu.be" and len(parts) == 1:
+        value = parts[0]
+    else:
+        return ""
+    return value if VIDEO_ID.fullmatch(value) else ""
+
+
+def google_reason(error):
+    try:
+        reasons = json.loads(error.content)["error"]["errors"]
+        return next((item["reason"] for item in reasons if item.get("reason") in GOOGLE_REASONS), "")
+    except (KeyError, TypeError, ValueError):
+        return ""
+
+
+def http_error(error):
+    reason = google_reason(error)
+    return f"HTTP {error.resp.status}" + (f", {reason}" if reason else "")
 
 
 def validate_metadata(title, description, tags):
@@ -75,7 +119,10 @@ class YouTubeUploader:
         try:
             service = build("youtube", "v3", credentials=credentials)
             channels = service.channels().list(part="id,snippet", mine=True).execute().get("items", [])
-        except (HttpError, *TRANSPORT_ERRORS):
+        except HttpError as error:
+            raise UploadRejected(f"YouTube channel verification failed ({http_error(error)}). Check API access.",
+                                 google_reason(error)) from None
+        except TRANSPORT_ERRORS:
             raise UploadRejected("Could not verify YouTube authorization. Check access or authorize the channel again.") from None
         if len(channels) != 1 or channels[0]["id"] != self.destination_id:
             raise UploadRejected("The authorized YouTube channel does not match the configured channel ID.")
@@ -112,6 +159,27 @@ class YouTubeUploader:
             raise UploadRejected("YouTube needs one-time authorization. Run python -m uploader.youtube authorize.") from None
         return self._verified_service(credentials)[0]
 
+    def check_channel(self):
+        self._service()
+
+    def videos(self, ids):
+        if not ids or any(not VIDEO_ID.fullmatch(value) for value in ids):
+            raise UploadRejected("Expected valid YouTube video IDs.")
+        service = self._service()
+        found = {}
+        try:
+            for offset in range(0, len(ids), 50):
+                response = service.videos().list(part="id,snippet,status,processingDetails",
+                                                id=",".join(ids[offset:offset + 50])).execute(num_retries=2)
+                found.update((item["id"], item) for item in response.get("items", [])
+                             if item.get("snippet", {}).get("channelId") == self.destination_id)
+        except HttpError as error:
+            raise UploadRejected(f"YouTube video verification failed ({http_error(error)}).",
+                                 google_reason(error)) from None
+        except TRANSPORT_ERRORS:
+            raise UploadRejected("Could not verify video status. Retry verification.") from None
+        return found
+
     def upload(self, request: UploadRequest, on_progress=None):
         validate_metadata(request.title, request.description, request.tags)
         if request.privacy not in PRIVACY_CHOICES:
@@ -147,16 +215,17 @@ class YouTubeUploader:
                     on_progress(int(progress.progress() * 100))
         except HttpError as error:
             code = error.resp.status
-            if not getattr(insert, "resumable_uri", None) and code in (400, 401, 403, 413, 415, 422):
-                raise UploadRejected(f"YouTube rejected the upload (HTTP {code}).") from None
-            raise UploadUncertain(f"YouTube returned HTTP {code}. Check YouTube Studio before retrying.") from None
+            if not getattr(insert, "resumable_uri", None) and code in (400, 401, 403, 413, 415, 422, 429):
+                raise UploadRejected(f"YouTube rejected the upload ({http_error(error)}).",
+                                     google_reason(error) or ("rateLimitExceeded" if code == 429 else "")) from None
+            raise UploadUncertain(f"YouTube upload outcome unknown ({http_error(error)}). Check YouTube Studio.") from None
         except TRANSPORT_ERRORS:
             raise UploadUncertain("The upload connection ended. Check YouTube Studio before retrying.") from None
         finally:
             media.stream().close()
 
         video_id = response.get("id")
-        if not video_id:
+        if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id):
             raise UploadUncertain("YouTube returned no video ID. Check YouTube Studio before retrying.")
         actual_privacy = response.get("status", {}).get("privacyStatus", "")
         message = ""
@@ -166,8 +235,6 @@ class YouTubeUploader:
             message = " ".join(filter(None, (message, "YouTube did not confirm the requested publish time.")))
         elif request.publish_at and not message:
             message = f"Scheduled to go public at {status['publishAt']}."
-        if on_progress:
-            on_progress(100)
         return UploadResult("uploaded", video_id, f"https://www.youtube.com/watch?v={video_id}", actual_privacy, message)
 
     def set_thumbnail(self, request: UploadRequest, video_id):

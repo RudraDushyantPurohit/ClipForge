@@ -15,7 +15,7 @@ from . import calendar, queue
 def arguments():
     parser = argparse.ArgumentParser(prog="python -m bom")
     commands = parser.add_subparsers(dest="action", required=True)
-    for name in ("plan", "status", "preflight"):
+    for name in ("plan", "status", "preflight", "capacity"):
         commands.add_parser(name)
     commands.add_parser("calendar").add_argument("day", type=date.fromisoformat)
     for name in ("approve", "cancel", "prioritize"):
@@ -23,7 +23,7 @@ def arguments():
         cmd.add_argument("keys", nargs="+", type=queue.report_id)
         if name == "approve":
             cmd.add_argument("--ref", required=True, help="T3 user approval message reference")
-    for name in ("propose", "defer", "render", "audit", "publish", "verify", "inspect", "import-live"):
+    for name in ("propose", "defer", "render", "audit", "publish", "verify", "inspect", "import-live", "reconcile"):
         cmd = commands.add_parser(name)
         cmd.add_argument("key", type=queue.report_id)
         if name in ("propose", "import-live"):
@@ -33,6 +33,8 @@ def arguments():
             cmd.add_argument("rank", type=int)
         if name in ("propose", "defer"):
             cmd.add_argument("reason")
+        if name == "reconcile":
+            cmd.add_argument("video_id", help="Video already matched to this submission in YouTube Studio")
         if name == "render":
             cmd.add_argument("--from-step", choices=("research", "script", "visuals", "narration", "video"),
                              default="research")
@@ -50,11 +52,13 @@ def production_step(db, args):
         return
     if args.action == "import-live":
         _, digest, _ = production.audit(args.key)
-        post = production.receipt(digest)
+        saved = production.receipt(digest)
+        if not saved or not saved.video_id:
+            raise ValueError("Import requires an existing YouTube video receipt.")
         with db:
-            db.execute("""INSERT OR IGNORE INTO reports(id,day,session,rank,reason,due,status,digest,post)
+            db.execute("""INSERT OR IGNORE INTO reports(id,day,session,rank,reason,due,status,digest,video_id)
                           VALUES(?,?,?,0,'Historical receipt',0,'submitted',?,?)""",
-                       (args.key, args.day.isoformat(), args.session, digest, post))
+                       (args.key, args.day.isoformat(), args.session, digest, saved.video_id))
     row = queue.get(db, args.key)
     if args.action == "render":
         production.render(db, row, args.from_step)
@@ -62,6 +66,8 @@ def production_step(db, args):
         production.review(db, row)
     elif args.action == "publish":
         production.publish(db, row)
+    elif args.action == "reconcile":
+        production.reconcile(db, row, args.video_id)
     elif row["status"] != "published":
         production.verify(db, row)
 
@@ -86,6 +92,13 @@ def main():
     args = arguments()
     if args.action == "plan":
         print(json.dumps(calendar.plan(queue.now()), default=str, indent=2))
+        return
+    if args.action == "capacity":
+        from .production import upload_window
+
+        count, allowance, reset = upload_window()
+        print(f"Local receipts today: {count}/{allowance}. Next quota day: {reset:%F %R %Z}.")
+        print("Estimate only. Other clients and channel limits can reduce availability.")
         return
     if args.action == "calendar":
         print(json.dumps(calendar.discover(args.day), ensure_ascii=False))

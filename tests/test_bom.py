@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bom import calendar, production, queue
-from uploader.router import UploadResult, UploadUncertain
+from uploader.router import UploadRejected, UploadResult, UploadRouter, UploadUncertain
 
 
 class CalendarTests(unittest.TestCase):
@@ -125,11 +125,17 @@ class ManagerTests(unittest.TestCase):
             self.addCleanup(setting.stop)
         production.review(self.db, self.row())
 
+    def accepted_upload(self):
+        self.adapter.upload.return_value = UploadResult("uploaded", "abcdefghijk", privacy="public")
+        self.adapter.videos.return_value = {"abcdefghijk": {
+            "status": {"privacyStatus": "public", "uploadStatus": "processed"},
+            "processingDetails": {"processingStatus": "succeeded"},
+        }}
+
     def test_verified_upload_once_even_after_regeneration(self):
         self.prepare()
-        self.adapter.upload.return_value = UploadResult("submitted", provider_id="post")
+        self.accepted_upload()
         production.publish(self.db, self.row())
-        self.adapter.get_post_status.return_value = {"status": "sent", "externalLink": "https://youtube.test"}
         with patch("bom.production.public_video", side_effect=[False, True]):
             with self.assertRaises(ValueError):
                 production.verify(self.db, self.row())
@@ -154,16 +160,15 @@ class ManagerTests(unittest.TestCase):
         self.adapter.upload.assert_called_once()
         self.assertEqual(self.row()["status"], "submitting")
 
-    def test_crash_after_buffer_acceptance(self):
+    def test_crash_after_receipt_written(self):
         self.prepare()
-        self.adapter.upload.return_value = UploadResult("submitted", provider_id="post")
+        self.accepted_upload()
         production.publish(self.db, self.row())
         with self.db:
-            self.db.execute("UPDATE reports SET status='submitting',post=NULL WHERE id=?", (self.key,))
-        self.adapter.get_post_status.return_value = {"status": "sent", "externalLink": "https://youtube.test"}
+            self.db.execute("UPDATE reports SET status='submitting',video_id=NULL WHERE id=?", (self.key,))
         with patch("bom.production.public_video", return_value=True):
             production.verify(self.db, self.row())
-        self.adapter.get_post_status.assert_called_once_with("post")
+        self.adapter.videos.assert_called_once_with(["abcdefghijk"])
         self.assertEqual(self.row()["status"], "published")
 
     def test_changed_cut_or_cpu_fallback_blocks_upload(self):
@@ -180,7 +185,76 @@ class ManagerTests(unittest.TestCase):
         self.prepare()
         request, _, _ = production.audit(self.key)
         self.video.write_bytes(b"changed during upload")
-        router = production.UploadRouter({"youtube": self.adapter}, production.OUTPUT / "uploads.sqlite3")
+        router = UploadRouter({"youtube": self.adapter}, production.OUTPUT / "uploads.sqlite3")
         result = router.publish({"youtube": request})["youtube"]
         self.assertEqual(result.status, "failed")
         self.adapter.upload.assert_not_called()
+
+    def test_processing_and_private_results_stay_submitted(self):
+        self.prepare()
+        self.accepted_upload()
+        production.publish(self.db, self.row())
+        item = self.adapter.videos.return_value["abcdefghijk"]
+        item["processingDetails"]["processingStatus"] = "processing"
+        with patch("bom.production.public_video") as playback:
+            with self.assertRaisesRegex(ValueError, "processing"):
+                production.verify(self.db, self.row())
+            item["processingDetails"]["processingStatus"] = "succeeded"
+            item["status"]["privacyStatus"] = "private"
+            with self.assertRaisesRegex(ValueError, "not public"):
+                production.verify(self.db, self.row())
+            playback.assert_not_called()
+        self.assertEqual(self.row()["status"], "submitted")
+
+    def test_daily_limit_preserves_audit(self):
+        self.prepare()
+        original = self.row()
+        self.adapter.upload.side_effect = UploadRejected("Quota exceeded.", "quotaExceeded")
+        with self.assertRaisesRegex(ValueError, "Quota"):
+            production.publish(self.db, self.row())
+        row = self.row()
+        self.assertEqual(row["status"], "audited")
+        self.assertEqual(row["audit"], original["audit"])
+        self.assertEqual(row["due"], int(production.retry_time("quotaExceeded").timestamp()))
+
+
+class MigrationTests(unittest.TestCase):
+    def test_migrate_archives_old_ids_and_locks_uncertain_receipts(self):
+        import sqlite3
+        from contextlib import closing
+
+        from bom.migrate import migrate
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bom_root = root / "bom"
+            archive = root / "archive"
+            with patch.object(queue, "ROOT", bom_root), patch.object(production, "OUTPUT", root):
+                with closing(queue.connect()) as db, db:
+                    queue.propose(db, "test-q1-fy2027", date(2026, 12, 22), "BMO", 1, "reason")
+                    db.execute("ALTER TABLE reports RENAME COLUMN video_id TO post")
+                    db.execute("""UPDATE reports SET status='published', digest='done', post='legacy',
+                        url='https://youtu.be/abcdefghijk', approval='owner', approved_at='saved', audit='stamp'""")
+                key = ("youtube", production.CHANNEL)
+                with closing(sqlite3.connect(root / "uploads.sqlite3")) as db, db:
+                    db.execute("""CREATE TABLE uploads(platform TEXT, destination TEXT, digest TEXT,
+                        status TEXT, video_id TEXT, url TEXT, privacy TEXT, message TEXT, provider_id TEXT,
+                        PRIMARY KEY(platform,destination,digest))""")
+                    db.executemany("INSERT INTO uploads VALUES (?,?,?,?,?,?,?,?,?)", [
+                        (*key, "done", "uploaded", "", "https://youtu.be/abcdefghijk", "public", "", "legacy"),
+                        (*key, "pending", "submitted", "", "", "", "", "old"),
+                    ])
+                with patch.object(production, "channel") as adapter:
+                    adapter.return_value.videos.return_value = {"abcdefghijk": {}}
+                    self.assertEqual(migrate(archive), (1, 2, 1))
+                    self.assertEqual(migrate(archive), (0, 0, 0))
+                    adapter.return_value.videos.assert_called_once_with(["abcdefghijk"])
+                with closing(queue.connect()) as db:
+                    row = queue.get(db, "test-q1-fy2027")
+                    self.assertEqual(row["video_id"], "abcdefghijk")
+                    self.assertEqual((row["approval"], row["approved_at"], row["audit"]), ("owner", "saved", "stamp"))
+                    self.assertNotIn("post", row.keys())
+                self.assertEqual(production.receipt("pending").status, "uncertain")
+            with closing(sqlite3.connect(archive / "uploads.sqlite3")) as db:
+                self.assertEqual(db.execute("SELECT provider_id FROM uploads WHERE digest='done'").fetchone(),
+                                 ("legacy",))

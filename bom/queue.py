@@ -44,8 +44,11 @@ def connect():
         id TEXT PRIMARY KEY, day TEXT NOT NULL, session TEXT NOT NULL,
         rank INTEGER NOT NULL, reason TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'proposed',
         priority INTEGER, approval TEXT, approved_at TEXT, due INTEGER NOT NULL,
-        note TEXT DEFAULT '', digest TEXT, audit TEXT, post TEXT, url TEXT
+        note TEXT DEFAULT '', digest TEXT, audit TEXT, video_id TEXT, url TEXT
     )""")
+    if "video_id" not in {row[1] for row in db.execute("PRAGMA table_info(reports)")}:
+        db.close()
+        raise ValueError("Migrate the BOM queue before using the new publisher.")
     return db
 
 
@@ -137,7 +140,9 @@ def handover(db):
             continue
         if row["status"] in ACTIVE:
             wake.append(max(current, due))
-        if row["status"] == "submitted":
+        if row["status"] == "submitted" or (
+            row["status"] == "submitting" and row["note"] == "Reconcile existing receipt before any retry"
+        ):
             wake.append(current + timedelta(minutes=30))
         detail = row["note"] or row["reason"]
         lines.append(f"- {row['id']} | {row['status']} | {due:%F %R %Z} {row['session']} | {detail}")

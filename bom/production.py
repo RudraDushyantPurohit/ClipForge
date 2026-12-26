@@ -7,17 +7,17 @@ import sqlite3
 import subprocess
 import sys
 from contextlib import closing
+from datetime import timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import requests
 
-from uploader.buffer import BufferUploader
-from uploader.router import UploadRequest, UploadRouter
-from uploader.youtube import validate_metadata
+from publishing import youtube_router
+from uploader.router import UploadRequest, ensure_receipts, read_receipt
+from uploader.youtube import VIDEO_ID, YouTubeUploader, validate_metadata
 
 from .calendar import USER_AGENT
-from .queue import checkpoint, get, require_due
+from .queue import checkpoint, get, now, require_due
 
 OUTPUT = Path("output")
 CHANNEL = "UC88We8Tq2wcTzZz1jlrNbpg"
@@ -25,13 +25,8 @@ CHANNEL = "UC88We8Tq2wcTzZz1jlrNbpg"
 
 def channel():
     import config
-    adapter = BufferUploader(config.BUFFER_API_KEY, config.BUFFER_CHANNEL_ID, config.VIDEO_CATEGORY_ID)
-    info = adapter.validate_channel()
-    if (config.YOUTUBE_UPLOAD_PROVIDER != "buffer" or adapter.destination_id != CHANNEL
-            or info["displayName"].casefold() != "beat or miss"
-            or config.YOUTUBE_CHANNEL_ID not in ("", CHANNEL)):
-        raise ValueError("Check the Beat Or Miss Buffer destination")
-    return adapter
+    return YouTubeUploader(CHANNEL, "", Path(config.BOM_YOUTUBE_TOKEN_FILE).expanduser(),
+                           config.VIDEO_CATEGORY_ID)
 
 
 def preflight():
@@ -42,7 +37,7 @@ def preflight():
     backend = _resolve_render_backend("gpu")
     if backend["mode"] != "gpu" or backend["codec"] != "h264_nvenc" or not backend["use_cuda"]:
         raise ValueError("Atlas needs NVENC and CUDA")
-    channel()
+    channel().check_channel()
 
 
 def render(db, row, step):
@@ -124,64 +119,150 @@ def review(db, row):
     checkpoint(db, row, "audited", audit=stamp, note="Verified for publication")
 
 
+def receipt(digest):
+    path = OUTPUT / "uploads.sqlite3"
+    if not path.exists():
+        return None
+    with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        ensure_receipts(db)
+        return read_receipt(db, ("youtube", CHANNEL, digest))
+
+
+def upload_window():
+    import config
+
+    try:
+        limit = int(config.BOM_YOUTUBE_DAILY_UPLOAD_LIMIT)
+        if limit <= 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("Set BOM_YOUTUBE_DAILY_UPLOAD_LIMIT to a positive integer.") from None
+    midnight = now().replace(hour=0, minute=0, second=0)
+    path = OUTPUT / "uploads.sqlite3"
+    count = 0
+    if path.exists():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            ensure_receipts(db)
+            count = db.execute("""SELECT COUNT(*) FROM uploads
+                WHERE platform='youtube' AND destination=? AND accepted_at>=?""",
+                               (CHANNEL, int(midnight.timestamp()))).fetchone()[0]
+    return count, limit, midnight + timedelta(days=1)
+
+
+def retry_time(reason):
+    if reason in ("quotaExceeded", "dailyLimitExceeded"):
+        return now().replace(hour=0, minute=0, second=0) + timedelta(days=1)
+    if reason == "uploadLimitExceeded":
+        return now() + timedelta(hours=24)
+    return now() + timedelta(minutes=30)
+
+
 def publish(db, row):
     require_due(row)
     if row["status"] != "audited":
         raise ValueError("Complete the editorial review and audit first")
-    adapter = channel()
     request, digest, stamp = audit(row["id"])
     if digest != row["digest"] or stamp != row["audit"]:
         raise ValueError("Artifacts changed since review")
+
+    prior = receipt(digest)
+    if prior is None:
+        count, limit, reset = upload_window()
+        if count >= limit:
+            message = "Local YouTube receipts reached the configured daily upload allowance."
+            checkpoint(db, row, "audited", note=message, due=int(reset.timestamp()))
+            raise ValueError(message)
+
     checkpoint(db, row, "submitting", note="Reconcile existing receipt before any retry")
-    router = UploadRouter({"youtube": adapter}, OUTPUT / "uploads.sqlite3")
-    result = router.publish({"youtube": request})["youtube"]
+    result = youtube_router(channel(), OUTPUT).publish({"youtube": request})["youtube"]
     current = get(db, row["id"])
-    if result.provider_id:
-        checkpoint(db, current, "submitted", post=result.provider_id, note=result.message)
+    if result.video_id:
+        checkpoint(db, current, "submitted", video_id=result.video_id, url=result.url,
+                   note=result.message or "YouTube accepted the video. Verify processing and visibility.")
     elif result.status == "failed":
-        checkpoint(db, current, "audited", note=result.message)
-    if result.status not in ("uploaded", "submitted"):
+        checkpoint(db, current, "audited", note=result.message, due=int(retry_time(result.reason).timestamp()))
+        raise ValueError(result.message)
+    else:
+        checkpoint(db, current, "submitting", note=result.message)
         raise ValueError(result.message)
 
 
-def public_video(url):
-    parsed = urlparse(url)
-    if parsed.hostname not in {"www.youtube.com", "youtube.com", "youtu.be", "m.youtube.com"}:
+def public_video(video_id):
+    # A separate anonymous playback check after the authenticated API status check.
+    try:
+        page = requests.get("https://www.youtube.com/watch", params={"v": video_id},
+                            headers={"User-Agent": USER_AGENT}, timeout=20)
+        page.raise_for_status()
+        match = re.search(r"ytInitialPlayerResponse\s*=\s*", page.text)
+        if not match:
+            return False
+        player = json.JSONDecoder().raw_decode(page.text[match.end():])[0]
+    except (requests.RequestException, ValueError):
         return False
-    video_id = parse_qs(parsed.query).get("v", [parsed.path.split("/")[-1]])[0]
-    if not re.fullmatch(r"[\w-]{11}", video_id):
-        return False
-    page = requests.get("https://www.youtube.com/watch", params={"v": video_id},
-                        headers={"User-Agent": USER_AGENT}, timeout=20)
-    page.raise_for_status()
-    match = re.search(r"ytInitialPlayerResponse\s*=\s*", page.text)
-    if not match:
-        return False
-    player = json.JSONDecoder().raw_decode(page.text[match.end():])[0]
     details = player.get("videoDetails", {})
-    visibility = player.get("microformat", {}).get("playerMicroformatRenderer", {})
     return (player.get("playabilityStatus", {}).get("status") == "OK"
-            and details.get("videoId") == video_id and details.get("channelId") == CHANNEL
-            and details.get("isPrivate") is False and visibility.get("isUnlisted") is False)
+            and details.get("videoId") == video_id and details.get("channelId") == CHANNEL)
 
 
-def receipt(digest):
-    with closing(sqlite3.connect(f"file:{OUTPUT}/uploads.sqlite3?mode=ro", uri=True)) as db:
-        record = db.execute("""SELECT provider_id FROM uploads
-            WHERE platform='youtube' AND destination=? AND digest=?""", (CHANNEL, digest)).fetchone()
-    if not record or not record[0]:
-        raise ValueError("Submission outcome unknown. Inspect Buffer. Keep the report locked.")
-    return record[0]
+def reconcile(db, row, video_id):
+    """Record an operator-confirmed video after an interrupted insert."""
+    if row["status"] not in ("submitting", "submitted") or row["video_id"]:
+        raise ValueError("Reconciliation requires a locked report without a video ID.")
+    if not VIDEO_ID.fullmatch(video_id):
+        raise ValueError("Enter the exact YouTube video ID shown in Studio.")
+    adapter = channel()
+    request, digest, stamp = audit(row["id"])
+    if (digest, stamp) != (row["digest"], row["audit"]):
+        raise ValueError("Reviewed artifacts have changed. Keep the report locked.")
+    item = adapter.videos([video_id]).get(video_id)
+    if not item or item["snippet"].get("title") != request.title:
+        raise ValueError("YouTube did not confirm the expected channel and reviewed title.")
+    key = ("youtube", CHANNEL, digest)
+    url = f"https://www.youtube.com/watch?v={video_id}"
+    with closing(sqlite3.connect(OUTPUT / "uploads.sqlite3")) as receipts, receipts:
+        receipts.execute("BEGIN IMMEDIATE")
+        ensure_receipts(receipts)
+        saved = read_receipt(receipts, key)
+        if saved and saved.video_id and saved.video_id != video_id:
+            raise ValueError("An existing receipt names another video. Keep the report locked.")
+        receipts.execute("""INSERT INTO uploads(platform,destination,digest,status,video_id,url,privacy)
+            VALUES (?,?,?,'uploaded',?,?,?) ON CONFLICT(platform,destination,digest) DO UPDATE SET
+            status=excluded.status, video_id=excluded.video_id, url=excluded.url,
+            privacy=excluded.privacy, message=''""",
+                         (*key, video_id, url, item.get("status", {}).get("privacyStatus", "")))
+    verify(db, row)
 
 
 def verify(db, row):
     if row["status"] not in ("submitting", "submitted"):
         raise ValueError("Expected an existing submission")
-    post_id = row["post"] or receipt(row["digest"])
-    post = channel().get_post_status(post_id)
-    url = post.get("externalLink") or ""
-    live = post["status"] == "sent" and public_video(url)
-    checkpoint(db, row, "published" if live else "submitted", post=post_id, url=url,
-               note=f"Buffer {post['status']}. Public playback verified: {live}")
-    if not live:
-        raise ValueError(f"Buffer {post_id}: {post['status']}. Public playback unconfirmed.")
+    saved = receipt(row["digest"])
+    video_id = row["video_id"] or (saved.video_id if saved else "")
+    if not video_id:
+        note = "Submission outcome unknown. Reconcile in YouTube Studio. Keep the report locked."
+        checkpoint(db, row, "submitting", note=note)
+        raise ValueError(note)
+    if saved and saved.video_id and saved.video_id != video_id:
+        raise ValueError("Report and receipt disagree about the video ID. Keep the report locked.")
+    video = channel().videos([video_id]).get(video_id)
+    verified = False
+    if not video:
+        note = "YouTube video missing or owned by another channel."
+    else:
+        status = video.get("status", {})
+        processing = video.get("processingDetails", {}).get("processingStatus")
+        upload_status = status.get("uploadStatus")
+        if upload_status in ("deleted", "failed", "rejected") or processing in ("failed", "terminated"):
+            note = "YouTube processing failed or the video was removed. Inspect YouTube Studio."
+        elif processing != "succeeded":
+            note = "YouTube processing has not succeeded yet."
+        elif status.get("privacyStatus") != "public":
+            note = ("YouTube publication is scheduled." if status.get("publishAt")
+                    else "YouTube video is not public. Inspect visibility in Studio.")
+        else:
+            verified = public_video(video_id)
+            note = "YouTube public playback verified." if verified else "YouTube API confirms public. Playback unconfirmed."
+    checkpoint(db, row, "published" if verified else "submitted", video_id=video_id,
+               url=f"https://www.youtube.com/watch?v={video_id}", note=note)
+    if not verified:
+        raise ValueError(note)

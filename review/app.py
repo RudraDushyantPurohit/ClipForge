@@ -25,8 +25,8 @@ def index():
 @app.route("/api/data")
 def get_data():
     safe = {k: v for k, v in _state["review_data"].items() if k not in ("video_path", "thumbnail_path")}
-    return jsonify({**safe, "channel_id": config.BUFFER_CHANNEL_ID if config.YOUTUBE_UPLOAD_PROVIDER == "buffer" else config.YOUTUBE_CHANNEL_ID,
-                    "provider": config.YOUTUBE_UPLOAD_PROVIDER, "can_refresh": _state["refresh"] is not None,
+    return jsonify({**safe, "channel_id": config.YOUTUBE_CHANNEL_ID,
+                    "can_refresh": _state["refresh"] is not None,
                     "has_thumbnail": bool(_thumbnail_path())})
 
 

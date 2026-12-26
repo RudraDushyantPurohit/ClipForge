@@ -93,26 +93,7 @@ See `python pipeline.py --help` and `python rerender.py --help` for model, stage
 Pexels provides stock images for non-card workflows when `PEXELS_API_KEY` is configured.
 ### YouTube authorization
 
-To use Buffer instead of a Google OAuth client, configure these values in `.env`:
-
-```dotenv
-YOUTUBE_UPLOAD_PROVIDER=buffer
-BUFFER_API_KEY=your_buffer_key
-BUFFER_CHANNEL_ID=your_buffer_channel_id
-```
-
-Give the key `account:read`, `assets:write`, `posts:write`, and `posts:read` permissions.
-Run `python -m uploader.buffer channels` to list connected YouTube channels and their Buffer IDs.
-Keep the key private. On Atlas, set the same environment variables for the worker.
-The optional `YOUTUBE_CHANNEL_ID` must match the connected YouTube channel if set.
-Buffer receives the MP4 and posts immediately after approval or explicit unattended opt-in.
-Public is the unattended default. Buffer may report a pending post before YouTube delivery completes.
-Repeat the upload command to refresh a pending receipt, or check the Buffer dashboard.
-Buffer uploads support MP4 files up to 100 MiB. Native YouTube keyword tags and custom thumbnails are unavailable through Buffer.
-Generated hashtags in the description are published. Keyword tags remain local.
-Do not share the API key in chat or commit it to version control.
-
-For the direct Google provider, set `YOUTUBE_UPLOAD_PROVIDER=google` and follow these steps.
+ClipForge publishes through YouTube Data API v3. Use a separate OAuth client and token for interactive uploads and BOM.
 
 1. Enable YouTube Data API v3 in Google Cloud and create a Desktop app OAuth client.
 2. Save the downloaded client JSON as `client_secret.json` or set `YOUTUBE_CLIENT_SECRET` in `.env`.
@@ -144,8 +125,15 @@ For scheduling, Studio uploads a private video and asks YouTube to publish it at
 `output/uploads.sqlite3` stores upload receipts. Repeating the same video and channel returns the saved result.
 If an upload result is uncertain, check the target channel in YouTube Studio. Keep the receipt if the video exists.
 
-Buffer backlog includes scheduled publishing, multipart uploads, and support for additional social networks.
-If the video is absent and the original process has stopped, remove only its `uncertain` or `in_progress` row before retrying.
+Keep uncertain or in-progress receipts locked until you identify the existing video. A missing result from a search does not establish that an upload failed.
+
+### BOM cutover on Atlas
+
+- Keep the automated agent token outside the repository. Set `BOM_YOUTUBE_TOKEN_FILE` if it differs from `~/.config/clipforge/bom-token.json`. BOM verifies the Beat Or Miss channel ID independently of interactive settings.
+- Set `BOM_YOUTUBE_DAILY_UPLOAD_LIMIT` to the project's upload allowance. The default is 100. Local receipts provide a partial count. Other hosts and channel-level limits can affect capacity.
+- Pause publication on all surfaces and wait for active workers to finish. Keep calendar refreshes enabled. Run `python -m bom.migrate --archive output/bom/cutover-archive` from the checkout. This saves both databases and the wake list in a private archive, then verifies ownership of historical Beat Or Miss videos.
+- Repeat the migration to verify that it has no further work. Check `python -m bom status` and run `python -m bom preflight` before resuming publication.
+- Use `python -m bom verify REPORT_ID` after an accepted upload. If an interrupted upload has no ID, match the report to its video in YouTube Studio first. Then run `python -m bom reconcile REPORT_ID VIDEO_ID` to record the receipt and verify it.
 
 Python projects can import `YouTubeUploader` from `uploader.youtube` and `UploadRequest` from `uploader.router`.
 Pass your own channel ID, OAuth client path, token path, category, and prepared metadata to use the adapter directly.

@@ -694,10 +694,6 @@ def _start_upload(confirmed):
     def run_upload():
         try:
             result = publish_youtube(confirmed, lambda value: _state.update(upload_pct=value))
-            if result.status == "submitted":
-                _state.update(upload_pct=0, upload_message=result.message)
-                _log(result.message)
-                return
             if result.status != "uploaded":
                 raise UploadRejected(result.message)
             _state.update(yt_url=result.url, upload_pct=100,
@@ -720,12 +716,8 @@ def _start_upload(confirmed):
 
 @app.route("/api/yt-status")
 def yt_status():
-    if config.YOUTUBE_UPLOAD_PROVIDER == "buffer":
-        return jsonify(provider="buffer", token=bool(config.BUFFER_CHANNEL_ID),
-                       secret=bool(config.BUFFER_API_KEY), channel_id=config.BUFFER_CHANNEL_ID)
     return jsonify(token=Path(config.YOUTUBE_TOKEN_FILE).is_file(),
-                   secret=Path(config.YOUTUBE_CLIENT_SECRET).is_file(), channel_id=config.YOUTUBE_CHANNEL_ID,
-                   provider="google")
+                   secret=Path(config.YOUTUBE_CLIENT_SECRET).is_file(), channel_id=config.YOUTUBE_CHANNEL_ID)
 
 
 @app.route("/api/upload", methods=["POST"])

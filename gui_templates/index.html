@@ -1019,13 +1019,11 @@ function checkYtStatus() {
     const td = document.getElementById('yt-token-dot');
     const tl = document.getElementById('yt-token-label');
     sd.className = 'yt-dot '+(d.secret?'ok':'bad');
-    sl.textContent = d.provider === 'buffer' ? (d.secret ? 'Buffer API key configured' : 'Buffer API key missing') : (d.secret ? 'OAuth client file found' : 'OAuth client file missing');
+    sl.textContent = d.secret ? 'OAuth client file found' : 'OAuth client file missing';
     td.className = 'yt-dot '+(d.token?'ok':'bad');
-    tl.textContent = d.provider === 'buffer' ? (d.token ? 'Buffer channel configured' : 'Buffer channel missing') : (d.token ? 'Auth token found' : 'YouTube authorization required');
-    document.getElementById('utab-schedule').hidden = d.provider === 'buffer';
-    if (d.provider === 'buffer') document.querySelectorAll('.youtube-channel').forEach(el => el.title = 'Buffer publishes description hashtags. Keyword tags and the custom thumbnail remain local.');
+    tl.textContent = d.token ? 'Auth token found' : 'YouTube authorization required';
     document.querySelectorAll('.youtube-channel').forEach(el => {
-      el.textContent = (d.channel_id ? `${d.provider === 'buffer' ? 'Buffer' : 'YouTube'} channel: ${d.channel_id}` : 'Configure a channel to upload.') + (d.provider === 'buffer' ? ' Description hashtags are published. Keyword tags and custom thumbnails stay local.' : '');
+      el.textContent = d.channel_id ? `YouTube channel: ${d.channel_id}` : 'Configure a channel to upload.';
     });
   });
 }

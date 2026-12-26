@@ -133,11 +133,8 @@ def _publish_video(video_path, script, research, args):
                               ("title", "description", "tags", "privacy", "made_for_kids", "contains_synthetic_media")})
         save_review()
 
-    print(f"Sending to YouTube via {config.YOUTUBE_UPLOAD_PROVIDER} with {confirmed.privacy} visibility.")
+    print(f"Sending to YouTube with {confirmed.privacy} visibility.")
     result = publish_youtube(confirmed, lambda percent: print(f"Upload progress: {percent}%"))
-    if result.status == "submitted":
-        print(result.message)
-        return
     if result.status != "uploaded":
         raise UploadRejected(result.message)
     print(f"YouTube upload: {result.url} ({result.privacy or 'visibility unconfirmed'})")
