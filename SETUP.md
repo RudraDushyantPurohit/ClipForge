@@ -131,7 +131,8 @@ Keep uncertain or in-progress receipts locked until you identify the existing vi
 
 - Keep the automated agent token outside the repository. Set `BOM_YOUTUBE_TOKEN_FILE` if it differs from `~/.config/clipforge/bom-token.json`. BOM verifies the Beat Or Miss channel ID independently of interactive settings.
 - Set `BOM_YOUTUBE_DAILY_UPLOAD_LIMIT` to the project's upload allowance. The default is 100. Local receipts provide a partial count. Other hosts and channel-level limits can affect capacity.
-- Pause publication on all surfaces and wait for active workers to finish. Keep calendar refreshes enabled. Run `python -m bom.migrate --archive output/bom/cutover-archive` from the checkout. This saves both databases and the wake list in a private archive, then verifies ownership of historical Beat Or Miss videos.
+- Pause publication on all surfaces and wait for active workers to finish. Keep calendar refreshes enabled.
+- From the checkout, run `python -m bom.migrate --archive ~/.local/state/clipforge/archives/youtube-cutover`. This saves both databases and the wake list outside the checkout. Migration verifies ownership of historical Beat Or Miss videos.
 - Repeat the migration to verify that it has no further work. Check `python -m bom status` and run `python -m bom preflight` before resuming publication.
 - Use `python -m bom verify REPORT_ID` after an accepted upload. If an interrupted upload has no ID, match the report to its video in YouTube Studio first. Then run `python -m bom reconcile REPORT_ID VIDEO_ID` to record the receipt and verify it.
 
