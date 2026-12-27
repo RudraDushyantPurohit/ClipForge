@@ -45,22 +45,49 @@ class UploadResult:
     privacy: str = ""
     message: str = ""
     reason: str = ""
+    synthetic_media_requested: bool | None = None
+    synthetic_media_echoed: bool | None = None
+
+    @property
+    def disclosure_message(self):
+        if self.synthetic_media_requested is None:
+            return "AI use setting unknown for this receipt."
+        if self.synthetic_media_echoed is None:
+            return "YouTube did not echo the AI use setting. Check YouTube Studio."
+        if self.synthetic_media_echoed != self.synthetic_media_requested:
+            return "YouTube echoed a different AI use setting. Check YouTube Studio."
+        setting = "Yes" if self.synthetic_media_echoed else "No"
+        return f"YouTube confirmed AI use: {setting} at upload."
 
 
-def ensure_receipts(db):
+def ensure_receipts(db, *, upgrade=False):
     db.execute("""CREATE TABLE IF NOT EXISTS uploads (
         platform TEXT, destination TEXT, digest TEXT,
         status TEXT, video_id TEXT DEFAULT '', url TEXT DEFAULT '',
         privacy TEXT DEFAULT '', message TEXT DEFAULT '', accepted_at INTEGER,
+        synthetic_media_requested INTEGER, synthetic_media_echoed INTEGER,
         PRIMARY KEY (platform, destination, digest))""")
-    if "accepted_at" not in {row[1] for row in db.execute("PRAGMA table_info(uploads)")}:
+    columns = {row[1] for row in db.execute("PRAGMA table_info(uploads)")}
+    if "accepted_at" not in columns:
         raise UploadRejected("Migrate existing upload receipts before using YouTube publication.")
+    if upgrade:
+        for name in ("synthetic_media_requested", "synthetic_media_echoed"):
+            if name not in columns:
+                db.execute(f"ALTER TABLE uploads ADD COLUMN {name} INTEGER")
 
 
 def read_receipt(db, key):
-    row = db.execute("""SELECT status, video_id, url, privacy, message FROM uploads
-        WHERE platform=? AND destination=? AND digest=?""", key).fetchone()
-    return UploadResult(*row) if row else None
+    query = db.execute("""SELECT * FROM uploads
+        WHERE platform=? AND destination=? AND digest=?""", key)
+    row = query.fetchone()
+    if row is None:
+        return None
+    record = dict(zip((column[0] for column in query.description), row))
+    requested = record.get("synthetic_media_requested")
+    echoed = record.get("synthetic_media_echoed")
+    return UploadResult(record["status"], record["video_id"], record["url"], record["privacy"], record["message"],
+                        synthetic_media_requested=None if requested is None else bool(requested),
+                        synthetic_media_echoed=None if echoed is None else bool(echoed))
 
 
 class UploadRouter:
@@ -107,12 +134,14 @@ class UploadRouter:
         self.receipt_path.parent.mkdir(parents=True, exist_ok=True)
         with closing(sqlite3.connect(self.receipt_path)) as db:
             with db:
+                db.execute("BEGIN IMMEDIATE")
                 try:
-                    ensure_receipts(db)
+                    ensure_receipts(db, upgrade=True)
                 except UploadRejected as error:
                     return UploadResult("failed", message=str(error))
                 claim = db.execute("""INSERT OR IGNORE INTO uploads
-                    (platform, destination, digest, status) VALUES (?, ?, ?, 'in_progress')""", key)
+                    (platform, destination, digest, status, synthetic_media_requested)
+                    VALUES (?, ?, ?, 'in_progress', ?)""", (*key, request.contains_synthetic_media))
                 if not claim.rowcount:
                     saved = read_receipt(db, key)
                     if saved.status == "in_progress":
@@ -130,11 +159,14 @@ class UploadRouter:
             except UploadUncertain as error:
                 result = UploadResult("uncertain", message=str(error))
 
+            result = replace(result, synthetic_media_requested=request.contains_synthetic_media)
             with db:
-                db.execute("""UPDATE uploads SET status=?, video_id=?, url=?, privacy=?, message=?, accepted_at=?
+                db.execute("""UPDATE uploads SET status=?, video_id=?, url=?, privacy=?, message=?, accepted_at=?,
+                    synthetic_media_requested=?, synthetic_media_echoed=?
                     WHERE platform=? AND destination=? AND digest=?""",
                            (result.status, result.video_id, result.url, result.privacy, result.message,
-                            int(time.time()) if result.video_id else None, *key))
+                            int(time.time()) if result.video_id else None, result.synthetic_media_requested,
+                            result.synthetic_media_echoed, *key))
             if result.video_id and request.thumbnail_path and hasattr(adapter, "set_thumbnail"):
                 try:
                     adapter.set_thumbnail(request, result.video_id)

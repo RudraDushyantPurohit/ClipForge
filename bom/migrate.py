@@ -61,6 +61,7 @@ def migrate(archive):
             report_columns = {col[1] for col in reports.execute("PRAGMA table_info(reports)")}
             if ("accepted_at" in upload_columns and "provider_id" not in upload_columns
                     and "video_id" in report_columns and "post" not in report_columns):
+                ensure_receipts(uploads, upgrade=True)
                 return 0, 0, 0
 
             receipt_rows = uploads.execute("SELECT * FROM uploads").fetchall()
@@ -89,7 +90,7 @@ def migrate(archive):
                 uploads.execute("ALTER TABLE uploads ADD COLUMN accepted_at INTEGER")
             if "provider_id" in upload_columns:
                 uploads.execute("ALTER TABLE uploads DROP COLUMN provider_id")
-            ensure_receipts(uploads)
+            ensure_receipts(uploads, upgrade=True)
             locked = 0
             for row in receipt_rows:
                 if row["platform"] != "youtube":

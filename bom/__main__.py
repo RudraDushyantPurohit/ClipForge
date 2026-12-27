@@ -65,7 +65,8 @@ def production_step(db, args):
     elif args.action == "audit":
         production.review(db, row)
     elif args.action == "publish":
-        production.publish(db, row)
+        result = production.publish(db, row)
+        print(result.disclosure_message)
     elif args.action == "reconcile":
         production.reconcile(db, row, args.video_id)
     elif row["status"] != "published":
@@ -78,7 +79,18 @@ def run(db, args):
     elif args.action in ("approve", "prioritize", "cancel"):
         queue.decide(db, args.action, args.keys, getattr(args, "ref", None))
     elif args.action == "inspect":
-        print(json.dumps(dict(queue.get(db, args.key)), indent=2))
+        report = dict(queue.get(db, args.key))
+        if report["status"] in queue.SUBMITTED and report["digest"]:
+            from .production import receipt
+
+            saved = receipt(report["digest"])
+            if saved:
+                report["upload_disclosure"] = {
+                    "requested": saved.synthetic_media_requested,
+                    "echoed": saved.synthetic_media_echoed,
+                    "message": saved.disclosure_message,
+                }
+        print(json.dumps(report, indent=2))
         return
     elif args.action != "status":
         with queue.worker():

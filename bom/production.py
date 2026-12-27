@@ -179,6 +179,7 @@ def publish(db, row):
     if result.video_id:
         checkpoint(db, current, "submitted", video_id=result.video_id, url=result.url,
                    note=result.message or "YouTube accepted the video. Verify processing and visibility.")
+        return result
     elif result.status == "failed":
         checkpoint(db, current, "audited", note=result.message, due=int(retry_time(result.reason).timestamp()))
         raise ValueError(result.message)

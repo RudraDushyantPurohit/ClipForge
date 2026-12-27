@@ -135,7 +135,10 @@ class ManagerTests(unittest.TestCase):
     def test_verified_upload_once_even_after_regeneration(self):
         self.prepare()
         self.accepted_upload()
-        production.publish(self.db, self.row())
+        accepted = production.publish(self.db, self.row())
+        self.assertIs(accepted.synthetic_media_requested, True)
+        self.assertIsNone(accepted.synthetic_media_echoed)
+        self.assertIn("Check YouTube Studio", accepted.disclosure_message)
         with patch("bom.production.public_video", side_effect=[False, True]):
             with self.assertRaises(ValueError):
                 production.verify(self.db, self.row())
@@ -163,6 +166,8 @@ class ManagerTests(unittest.TestCase):
     def test_crash_after_receipt_written(self):
         self.prepare()
         self.accepted_upload()
+        self.adapter.upload.return_value = UploadResult("uploaded", "abcdefghijk", privacy="public",
+                                                        synthetic_media_echoed=True)
         production.publish(self.db, self.row())
         with self.db:
             self.db.execute("UPDATE reports SET status='submitting',video_id=NULL WHERE id=?", (self.key,))
@@ -170,6 +175,10 @@ class ManagerTests(unittest.TestCase):
             production.verify(self.db, self.row())
         self.adapter.videos.assert_called_once_with(["abcdefghijk"])
         self.assertEqual(self.row()["status"], "published")
+        saved = production.receipt(self.row()["digest"])
+        self.assertIs(saved.synthetic_media_requested, True)
+        self.assertIs(saved.synthetic_media_echoed, True)
+        self.adapter.upload.assert_called_once()
 
     def test_changed_cut_or_cpu_fallback_blocks_upload(self):
         self.prepare()

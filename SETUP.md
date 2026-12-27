@@ -123,6 +123,9 @@ If coverage expires during approval, refresh the YouTube details and review them
 For scheduling, Studio uploads a private video and asks YouTube to publish it at the chosen time.
 
 `output/uploads.sqlite3` stores upload receipts. Repeating the same video and channel returns the saved result.
+The receipt also records the requested AI use setting and the value YouTube echoed when it accepted the video.
+A missing or different echo calls for a check of **Attributes → AI use** in YouTube Studio for the existing video.
+[YouTube's video lookup](https://developers.google.com/youtube/data/reference/rest/v3/videos#status.containsSyntheticMedia) omits this setting. Older receipts may have no disclosure record.
 If an upload result is uncertain, check the target channel in YouTube Studio. Keep the receipt if the video exists.
 
 Keep uncertain or in-progress receipts locked until you identify the existing video. A missing result from a search does not establish that an upload failed.

@@ -227,15 +227,19 @@ class YouTubeUploader:
         video_id = response.get("id")
         if not isinstance(video_id, str) or not VIDEO_ID.fullmatch(video_id):
             raise UploadUncertain("YouTube returned no video ID. Check YouTube Studio before retrying.")
-        actual_privacy = response.get("status", {}).get("privacyStatus", "")
+        returned_status = response.get("status") or {}
+        actual_privacy = returned_status.get("privacyStatus", "")
+        echoed_disclosure = returned_status.get("containsSyntheticMedia")
         message = ""
         if actual_privacy != status["privacyStatus"]:
             message = f"YouTube did not confirm the requested {status['privacyStatus']} visibility."
-        if request.publish_at and not response.get("status", {}).get("publishAt"):
+        if request.publish_at and not returned_status.get("publishAt"):
             message = " ".join(filter(None, (message, "YouTube did not confirm the requested publish time.")))
         elif request.publish_at and not message:
             message = f"Scheduled to go public at {status['publishAt']}."
-        return UploadResult("uploaded", video_id, f"https://www.youtube.com/watch?v={video_id}", actual_privacy, message)
+        return UploadResult("uploaded", video_id, f"https://www.youtube.com/watch?v={video_id}", actual_privacy, message,
+                            synthetic_media_requested=request.contains_synthetic_media,
+                            synthetic_media_echoed=echoed_disclosure if type(echoed_disclosure) is bool else None)
 
     def set_thumbnail(self, request: UploadRequest, video_id):
         try:

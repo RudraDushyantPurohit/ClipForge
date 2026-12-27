@@ -696,8 +696,9 @@ def _start_upload(confirmed):
             result = publish_youtube(confirmed, lambda value: _state.update(upload_pct=value))
             if result.status != "uploaded":
                 raise UploadRejected(result.message)
+            summary = result.message or f"Uploaded as {result.privacy}."
             _state.update(yt_url=result.url, upload_pct=100,
-                          upload_message=result.message or f"Uploaded as {result.privacy}.")
+                          upload_message=f"{summary} {result.disclosure_message}")
             _log(f"YouTube upload: {result.url}")
             if result.message:
                 _log(result.message, "warn")

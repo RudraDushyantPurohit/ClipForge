@@ -1,7 +1,11 @@
 import copy
+import hashlib
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from pathlib import Path
@@ -40,6 +44,33 @@ class UploadRouterTests(unittest.TestCase):
         self.assertEqual(first.message, "Thumbnail failed.")
         self.assertEqual(self.publish(), first)
         self.adapter.upload.assert_called_once()
+
+    def test_disclosure_is_saved_with_the_id_and_survives_reopening(self):
+        self.request = replace(self.request, contains_synthetic_media=True)
+        self.adapter.upload.return_value = replace(self.adapter.upload.return_value, synthetic_media_echoed=False)
+        first = self.publish()
+        self.assertIs(first.synthetic_media_requested, True)
+        self.assertIs(first.synthetic_media_echoed, False)
+        self.assertIn("Check YouTube Studio", first.disclosure_message)
+        self.router = UploadRouter({"youtube": self.adapter}, self.router.receipt_path)
+        self.assertEqual(self.publish(), first)
+        self.adapter.upload.assert_called_once()
+
+    def test_older_receipt_keeps_the_existing_id_and_unknown_disclosure(self):
+        digest = hashlib.sha256(self.request.video_path.read_bytes()).hexdigest()
+        with closing(sqlite3.connect(self.router.receipt_path)) as db, db:
+            db.execute("""CREATE TABLE uploads (
+                platform TEXT, destination TEXT, digest TEXT, status TEXT, video_id TEXT,
+                url TEXT, privacy TEXT, message TEXT, accepted_at INTEGER,
+                PRIMARY KEY (platform, destination, digest))""")
+            db.execute("INSERT INTO uploads VALUES ('youtube', 'test-channel', ?, 'uploaded', ?, '', 'public', '', 1)",
+                       (digest, "previous-id"))
+        first = self.publish()
+        self.assertEqual(first.video_id, "previous-id")
+        self.assertIsNone(first.synthetic_media_requested)
+        self.assertIsNone(first.synthetic_media_echoed)
+        self.assertEqual(self.publish(), first)
+        self.adapter.upload.assert_not_called()
 
     def test_uncertain_upload_blocks_retry(self):
         self.adapter.upload.side_effect = UploadUncertain("Connection lost.")
@@ -115,6 +146,27 @@ class YouTubeAdapterTests(unittest.TestCase):
             "privacyStatus": "private", "publishAt": date,
             "selfDeclaredMadeForKids": False, "containsSyntheticMedia": True,
         })
+
+    @patch("uploader.youtube.MediaFileUpload")
+    def test_disclosure_echo_distinguishes_booleans_from_omission(self, media):
+        adapter = YouTubeUploader("target-id", "client.json", "token.json")
+        service = Mock()
+        with patch.object(adapter, "_service", return_value=service):
+            for requested, echo, expected in (
+                (True, {"containsSyntheticMedia": True}, True),
+                (False, {"containsSyntheticMedia": False}, False),
+                (True, {}, None),
+                (True, {"containsSyntheticMedia": "false"}, None),
+            ):
+                with self.subTest(requested=requested, echo=echo):
+                    service.videos.return_value.insert.return_value.next_chunk.return_value = (
+                        None, {"id": "abcdefghijk", "status": {"privacyStatus": "private", **echo}})
+                    request = UploadRequest(Path("short.mp4"), "Title", "Description",
+                                            contains_synthetic_media=requested)
+                    result = adapter.upload(request)
+                    self.assertIs(result.synthetic_media_requested, requested)
+                    self.assertIs(result.synthetic_media_echoed, expected)
+                    self.assertEqual(result.status, "uploaded")
 
     def test_metadata_limits(self):
         validate_metadata("a" * 100, "é" * 2500, ("sector news", "oracle"))

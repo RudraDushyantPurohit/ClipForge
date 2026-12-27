@@ -138,6 +138,7 @@ def _publish_video(video_path, script, research, args):
     if result.status != "uploaded":
         raise UploadRejected(result.message)
     print(f"YouTube upload: {result.url} ({result.privacy or 'visibility unconfirmed'})")
+    print(result.disclosure_message)
     if result.message:
         print(result.message)
 

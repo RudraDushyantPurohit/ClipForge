@@ -100,6 +100,8 @@ Do not reschedule a past time. Stop recurring checks on a completed queue.
 6. Recheck approval and any cancellations. Run `publish ID` once, then `verify ID`.
    Use only BOM for publication. Never bypass it with pipeline auto-upload.
    Use `verify ID` while YouTube processes the video. For an unknown outcome, match the existing video in YouTube Studio and use `reconcile ID VIDEO_ID`.
+   Use `inspect ID` for the AI use setting requested and echoed at upload. Check the existing video's
+   AI use setting in YouTube Studio if the echo is missing or differs from the request.
    Never regenerate, clear receipts or resubmit to resolve an ambiguous outcome.
    Report unresolved issues and continue with other eligible work.
 7. Report verified public links, outstanding evidence, blockers and next check in Pacific time.
